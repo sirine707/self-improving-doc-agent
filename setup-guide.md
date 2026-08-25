@@ -10,9 +10,9 @@
 | Extraction | Deterministic HTML parsing (no VLM) | VLM, after PDF→image rasterization |
 | Node type | `Clause` | `Sheet` |
 | Cross-reference example | "Amendment references base agreement" | "Framing detail references floor plan dimensions" |
-| Reasoning question | "Does this policy stack have a coverage gap?" | "Does this stair framing satisfy code?" |
+| Reasoning question | "Does this amendment supersede the non-compete in the base agreement?" | "Does this stair framing satisfy code?" |
 | Rule engine | — | `src/rules/`, numeric checks against ICC thresholds |
-| Eval backing | CUAD v1, ~13,000 expert labels | handful of manually spot-checked sheets — too small to gate CI |
+| Eval backing | CUAD v1, ~13,000 expert labels (clause **classification**); reference resolution needs its own gold set, built from MCC `amend`/`restate` flags | handful of manually spot-checked sheets — too small to gate CI |
 | Loop scope | Full: ingestion → agent → corrections → DPO | **Deliberately thin: ingestion + eval only, no DPO** — the eval data doesn't support it yet |
 
 Both tracks share: the same Neo4j graph (different node labels, id-prefixed to avoid collision), the same Qdrant vector index, the same LangGraph agent pattern, the same Streamlit review UI, the same correction schema. Track B stops short of the DPO loop by design — the contrast between tracks is the demonstration, not forced symmetry.
@@ -37,7 +37,7 @@ Both tracks share: the same Neo4j graph (different node labels, id-prefixed to a
   - **Track B:** rasterize each PDF page to an image (PyMuPDF/pdf2image) first, then run a VLM (GPT-4o / Claude / Qwen2-VL) per page to extract dimensions, callouts, symbols, and cross-sheet references.
   - **Rule engine (`src/rules/`):** deterministic numeric checks (e.g. stair rise/run) against ICC-sourced thresholds — stores only the specific constants used, not bulk ICC text (copyrighted).
   - Resolve fuzzy/implicit references via Qdrant embedding search; resolve exact references via Neo4j graph lookup — same resolution logic, both tracks.
-  - Build the first Inspect AI eval tasks: `reference_resolution` (Track A, scored against CUAD v1), `blueprint_extraction` (Track B, scored against manually spot-checked gold sheets — small, not a CI gate), and `rule_engine_checks` (hand-verified pass/fail cases).
+  - Build the first Inspect AI eval tasks: `clause_classification` (Track A, scored against CUAD v1 — CUAD's 41 questions are all *within-document* span extraction, so this is what its ~13,000 labels actually score), `reference_resolution` (Track A, scored against a gold set built from MCC metadata flags — see §7), `blueprint_extraction` (Track B, scored against manually spot-checked gold sheets — small, not a CI gate), and `rule_engine_checks` (hand-verified pass/fail cases).
 
 - **Stage 2 — Agent reasoning:**
   - Build a LangGraph agent that traverses the graph, answers questions, and returns a structured citation trail — same agent pattern for both tracks, routed to the right node type.
@@ -95,7 +95,8 @@ brain-doc-agent/
 │   └── propagation/                  # Stage 4A worker — shared
 ├── evals/
 │   ├── tasks/                        # Inspect AI Task definitions
-│   │   ├── reference_resolution.py    # Track A, scored against CUAD v1 (~13,000 labels)
+│   │   ├── clause_classification.py   # Track A, scored against CUAD v1 (~13,000 within-document span labels)
+│   │   ├── reference_resolution.py    # Track A, scored against a gold set derived from MCC amend/restate flags
 │   │   ├── blueprint_extraction.py    # Track B, scored against a small manually spot-checked gold set
 │   │   └── rule_engine_checks.py      # deterministic code-compliance checks, scored against hand-verified pass/fail cases
 │   ├── scorers/
@@ -116,7 +117,7 @@ Config separated from code, schemas as first-class artifacts, data pipelines ver
 
 | Object | Key fields |
 |---|---|
-| **Document node** | `doc_id, doc_type, track(contracts/blueprint), source_filename, ingestion_timestamp, version, checksum(sha256), page_count, ocr_confidence(nullable — Track A is HTML, no OCR; populated for Track B only), extraction_method` |
+| **Document node** | `doc_id, doc_type, track(contracts/blueprint), source_filename, ingestion_timestamp, version, checksum(sha256), page_count(nullable — HTML has no page system; required on the VLM path), ocr_confidence(nullable — no OCR runs on HTML; populated on the VLM path only), extraction_method` — both nullable fields key off `extraction_method`, **not** `track`: the 6 `application/pdf` rows are `track=contracts` with `extraction_method=vlm` and so do carry page_count/ocr_confidence. |
 | **Clause node** (Track A) | `node_id(prefixed "clause_"), doc_id, char_start, char_end, section_heading, dom_path, text, extracted_at, extractor_model_version, confidence_score, is_superseded, superseded_by, superseded_at` — no `bbox`/`page_number`: MCC contracts are styled HTML with no coordinate system, those fields would be permanently dead. `char_start`/`char_end` + `dom_path` are the real anchor the citation-faithfulness scorer needs. |
 | **Sheet node** (Track B) | `node_id(prefixed "sheet_"), doc_id, sheet_type(floorplan/framing/elevation/electrical/...), planset_id, extracted_at, extractor_model_version(VLM), confidence_score, dimensions{}, callouts[]` |
 | **Reference edge** | `source_node_id, target_node_id, reference_type(cites/supersedes/amends/references_detail), resolution_method(exact/fuzzy), resolution_confidence, resolved_at, resolver_model_version` |
@@ -191,16 +192,24 @@ Run locally: `docker compose up` from the repo root. This is the entire non-GPU 
 dvc init
 dvc remote add -d storage <s3-or-gdrive-bucket>
 
-# Track A
+# Track A — present now
 dvc add data/raw/mcc_slice data/raw/cuad_v1
-# Track B
-dvc add data/raw/blueprint_samples
-
 dvc add data/processed evals/datasets
-git add data/raw/*.dvc data/processed.dvc .gitignore
-git commit -m "version raw data: MCC slice, CUAD v1, Medeek blueprint samples"
+
+# Track B — run this ONLY after the plansets are downloaded; `dvc add` on a
+# missing path is a hard error, so it cannot be part of the initial run.
+# dvc add data/raw/blueprint_samples
+
+# Track every .dvc pointer that the commands above created. Note evals/datasets.dvc
+# lands at the repo root, not under data/, so a data/-only glob would miss it.
+git add data/raw/*.dvc data/processed.dvc evals/datasets.dvc .gitignore
+git commit -m "version raw data: MCC slice, CUAD v1"
 ```
-Ties every eval run and training run to a specific dataset version (`eval_run.dataset_version` in the schema references this). **Note:** Medeek plansets are copyrighted sample drawings, free to view/use for a portfolio project but not for public redistribution — keep `blueprint_samples` on a private DVC remote, not pushed to public repo files.
+Ties every eval run and training run to a specific dataset version (`eval_run.dataset_version` in the schema references this).
+
+**Do not hand-write `data/raw/` into `.gitignore`.** `dvc add` writes its own narrow rules (it appends `/mcc_slice` to `data/raw/.gitignore`), which ignore the *contents* while leaving the `.dvc` pointer files visible to git. A blanket `data/raw/` rule ignores the pointers too, and `git add data/raw/*.dvc` then fails with "paths are ignored by one of your .gitignore files" — the pointers are the one thing git must track.
+
+**Note:** Medeek plansets are copyrighted sample drawings, free to view/use for a portfolio project but not for public redistribution — keep `blueprint_samples` on a private DVC remote, not pushed to public repo files.
 
 ---
 
@@ -261,7 +270,9 @@ The comparison table promises "deterministic numeric code checks (e.g. stair ris
 ```bash
 pip install inspect-ai
 ```
-- `evals/tasks/reference_resolution.py` — Track A, run against the DVC-versioned CUAD v1 gold set.
+- `evals/tasks/clause_classification.py` — Track A, run against the DVC-versioned CUAD v1 gold set. **CUAD scores clause classification, not reference resolution:** all 41 of its questions are within-document span extraction ("Document Name", "Parties", "Agreement Date", ...), with answers shaped `{"text", "answer_start"}`. It contains no cross-document reference annotations at all — a keyword scan of the full question set for `amend`/`supersed`/`refer`/`exhibit`/`incorporat`/`attach` returns nothing. Its `answer_start` is a character offset, which is exactly why `Clause` anchors on `char_start`/`char_end`: the gold set is directly scoreable against our nodes.
+- `evals/tasks/reference_resolution.py` — Track A, run against a gold set we build ourselves, because no public benchmark covers this task. `metadata.csv` carries the raw material: **7,428 rows flagged `amend`, 4,368 `restate`, 150 `termination`, 10 `joinder`**, and **2,399 of 5,285 CIKs have both an amendment and a candidate base agreement**. Match on `cik` + `parties`, hand-verify a few hundred pairs, and that is real supersedes/amends ground truth. Building the eval set is itself a stronger portfolio story than reusing a benchmark that does not fit.
+- `evals/tasks/rule_engine_checks.py` — deterministic numeric code checks (§6b), scored against hand-verified pass/fail cases. Non-GPU and fast, so it belongs in the CI suite.
 - `evals/tasks/blueprint_extraction.py` — Track B, run against a small manually spot-checked gold set (pick a few Medeek sheets, hand-verify dimensions/callouts).
 - Log results with `run_id` + `track` + `git_commit_sha` + `dataset_version` attached.
 - Wire into a GitHub Action so eval runs automatically on every PR touching `src/ingestion/` — eval as a CI gate, not a manual notebook check.
@@ -308,22 +319,24 @@ Back on your local machine: pull the adapter, point `agent_solver` at it (tempor
 
 This is the step that makes DPO *visible*, not just a training log. Without this, the adapter is just a file — this is what proves it changed behavior.
 
-**Serve base model + adapter side by side:**
-```bash
-# Base model, port 8001
-vllm serve <base-model-id> --port 8001
+**Serve base and adapter from ONE server.** vLLM's `--enable-lora` exposes both through a single endpoint, selected per-request by the `model` field:
 
-# DPO-adapted model, port 8002 (LoRA adapter loaded on top of the same base)
-vllm serve <base-model-id> --enable-lora --lora-modules dpo-v1=./adapters/dpo_pairs_v1 --port 8002
+```bash
+vllm serve <base-model-id> \
+  --enable-lora \
+  --lora-modules dpo-v1=./adapters/dpo_pairs_v1 \
+  --port 8001
 ```
-Both can run locally if your GPU has room, or both on Colab/RunPod during the demo session — doesn't need to be permanent infrastructure, just needs to be live when you show it.
+Then query `model="<base-model-id>"` for the base and `model="dpo-v1"` for the adapted version, same port.
+
+Do **not** run two `vllm serve` processes for this. Each loads its own full copy of the base weights (~15 GB for a 7B in fp16), so two servers need ~30 GB — more than a Colab T4 (16 GB) or L4 (24 GB) has, and it will OOM. One server holds one copy of the base plus a LoRA adapter that is megabytes. Cheaper, fits the GPU you actually have, and it is the way vLLM is designed to serve adapters.
 
 **Build a small before/after script** (`src/training/demo_before_after.py`):
 - Take 5–10 held-out cases from the regression-eval set where the *base* model got it wrong and the *corrected* answer is known.
-- Query both endpoints (base on :8001, adapted on :8002) with the same question.
+- Query the same endpoint twice with the same question, switching only the `model` field (base vs `dpo-v1`).
 - Print side by side: question → base answer + citations → adapted answer + citations → ground truth. This is the artifact that actually answers "did DPO do anything."
 
-**Wire it into the FastAPI layer** so the agent can be pointed at either endpoint via config (`AGENT_MODEL_ENDPOINT=base` vs `AGENT_MODEL_ENDPOINT=dpo-v1`) — lets you flip between base and fine-tuned in the same running system, not just in a standalone script, which is a stronger demo than a notebook comparison.
+**Wire it into the FastAPI layer** so the agent can be pointed at either model via config (`AGENT_MODEL=<base-model-id>` vs `AGENT_MODEL=dpo-v1`, same endpoint) — lets you flip between base and fine-tuned in the same running system, not just in a standalone script, which is a stronger demo than a notebook comparison.
 
 **What this proves, honestly:** on a small correction set, does the adapter fix the specific errors it was trained on (regression eval) without breaking things it got right before (no regression)? That's a real, defensible claim — "generally better" isn't, given the data volume. Keep the demo framed as the former.
 
