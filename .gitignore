@@ -1,8 +1,21 @@
-# --- Data: tracked by DVC, never by git (2.7GB) ---
-data/raw/
+# --- Data: contents tracked by DVC, pointers tracked by git ---
+# The `dir/*` + `!dir/*.dvc` form matters. A blanket `data/raw/` rule would also
+# hide the .dvc pointer files, which are the one thing git MUST track -- and
+# `git add data/raw/*.dvc` then fails with "paths are ignored by one of your
+# .gitignore files". So: ignore the entries, re-include the pointers.
+# `dvc add` also writes its own narrow rules (e.g. `/mcc_slice` into
+# data/raw/.gitignore), which is why that file is un-ignored too.
+data/raw/*
+!data/raw/*.dvc
+!data/raw/.gitignore
+
+# Pointers for these land OUTSIDE the ignored directory (data/processed.dvc and
+# evals/datasets.dvc sit one level up), so a plain directory rule is safe here.
 data/processed/
 evals/datasets/
-*.dvc.lock
+
+# NOT ignored: data/schemas/ -- exported JSON Schema is a reviewable artifact
+# that belongs in git, not a data blob.
 
 # --- Secrets ---
 .env
