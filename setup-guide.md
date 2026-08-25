@@ -86,7 +86,8 @@ brain-doc-agent/
 │   │   ├── extract_html.py            # Track A — deterministic HTML parsing (28,817 rows)
 │   │   ├── extract_blueprint.py       # Track B — PDF rasterization (PyMuPDF/pdf2image) → VLM extraction per page image; also handles the 6 Track A PDF rows
 │   │   ├── resolve.py                 # shared — fuzzy (Qdrant) + exact (Neo4j) resolution
-│   │   └── graph_repo.py              # shared write layer
+│   │   ├── graph_repo.py              # shared write layer — Neo4j only (Cypher lives here, nowhere else)
+│   │   └── vector_repo.py             # shared write layer — Qdrant only (embeddings/collections)
 │   ├── rules/                        # deterministic rule engine — numeric code checks (e.g. stair rise/run against ICC text), Track B only for now
 │   ├── agent/                        # Stage 2 (LangGraph) — shared, routes by node type
 │   ├── review/                       # Stage 3 (Streamlit) — shared UI, both tracks
@@ -238,7 +239,10 @@ Run on container startup via a small init script. Schema-as-code, not implicit.
 **Shared:**
 - `src/ingestion/resolve.py` — fuzzy resolution via Qdrant embedding search (vague/implicit references), exact resolution via Neo4j graph lookup (explicit IDs/citations). Same logic serves both tracks.
 - Structured JSON logging (`logging.yaml`) — not print statements.
-- Write to Neo4j/Qdrant only through a repository layer (`src/ingestion/graph_repo.py`) — never raw Cypher scattered through business logic. Keeps the propagation worker (Stage 4A) reusable across both tracks.
+- Write to the datastores only through a repository layer — never raw Cypher or Qdrant calls scattered through business logic. **One repository per backend**, since these are not the same kind of store and should not share a module:
+  - `src/ingestion/graph_repo.py` — Neo4j. The only file in the project containing runtime Cypher (`MERGE`/`MATCH`). Takes and returns Pydantic models from `src/schemas`, not dicts, so it can assume the data is already valid. Use `MERGE` not `CREATE` so re-ingestion is idempotent, and parameterized queries (`$node_id`) not f-strings — a contract containing a stray quote would break an interpolated query, and Neo4j caches plans per parameterized statement.
+  - `src/ingestion/vector_repo.py` — Qdrant. Collection setup, upserts, and similarity search. Qdrant is not a graph; it takes embedding vectors, so sharing a module with Cypher writes only obscures both.
+  - Both are reused by the propagation worker (Stage 4A) rather than reimplemented — which is the main reason the layer exists at all.
 
 ---
 
@@ -266,7 +270,7 @@ pip install inspect-ai
 
 ## 8. Stage 2 (agent) & Stage 3 (review UI)
 
-- Agent: `src/agent/graph.py` (LangGraph), tools call `graph_repo.py`.
+- Agent: `src/agent/graph.py` (LangGraph), tools call `graph_repo.py` (graph traversal) and `vector_repo.py` (semantic lookup) — never the drivers directly.
 - Review UI: `src/review/app.py` (Streamlit), writes through `src/review/correction_repo.py`.
 
 ---
