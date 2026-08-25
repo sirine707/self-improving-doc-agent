@@ -10,6 +10,7 @@ dependencies = [
     "pydantic-settings>=2.2",
     "neo4j>=5.20",
     "qdrant-client>=1.9",
+    "redis>=5.0",
     "python-json-logger>=2.0",
     "pyyaml>=6.0",
 ]
@@ -20,7 +21,7 @@ dependencies = [
 ingestion   = ["unstructured[html]>=0.14", "beautifulsoup4>=4.12", "lxml>=5.2", "pandas>=2.2"]
 agent       = ["langgraph>=0.2", "langchain-core>=0.3", "anthropic>=0.40"]
 review      = ["streamlit>=1.36"]
-propagation = ["celery>=5.4", "redis>=5.0"]
+propagation = ["celery>=5.4"]
 evals       = ["inspect-ai>=0.3"]
 dev         = ["pytest>=8.2", "ruff>=0.5", "black>=24.4", "dvc>=3.51"]
 

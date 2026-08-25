@@ -1,0 +1,16 @@
+# Local development overrides. Compose merges this on top of
+# docker-compose.yml automatically -- no -f flag needed.
+#
+# Why this file exists: the base compose leaves Redis unpublished, because in
+# the deployed shape the Celery worker runs inside the compose network and
+# reaches it as redis://redis:6379. During development the worker (and pytest)
+# run on the HOST, where that hostname does not resolve -- so the port has to
+# be published for `REDIS_URL=redis://localhost:6379/0` in .env to work.
+#
+# Keeping it here rather than in the base file means the production shape stays
+# internal-only, which is the point of having an override at all.
+
+services:
+  redis:
+    ports:
+      - "6379:6379"

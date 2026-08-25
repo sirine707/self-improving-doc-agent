@@ -1,0 +1,87 @@
+# The persistent, non-GPU stack (guide §2).
+#
+# Only the three STATEFUL services are here. The guide's api / worker /
+# review-ui services declare `build: ./src`, but there is no Dockerfile and no
+# application code yet, so including them makes `docker compose up` fail on the
+# build step before anything starts. Each gets added in the stage that creates
+# its code: api+worker with Stage 1/4A, review-ui with Stage 3.
+#
+# `docker compose down` keeps the named volumes; `down -v` wipes them.
+
+services:
+  neo4j:
+    image: neo4j:5-community
+    container_name: bda_neo4j
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set in .env}
+      # Passed in separately so the healthcheck can read it at runtime:
+      # NEO4J_AUTH is consumed by the entrypoint and never re-exported, so a
+      # healthcheck reading $$NEO4J_PASSWORD would see an empty string and fail
+      # auth against a database that is actually fine.
+      #
+      # The name deliberately does NOT start with NEO4J_. This image converts
+      # every NEO4J_-prefixed variable into a neo4j.conf setting, so a var
+      # called NEO4J_PASSWORD becomes a setting named PASSWORD, which does not
+      # exist -- and strict_validation then refuses to start the container.
+      BDA_NEO4J_PASSWORD: ${NEO4J_PASSWORD}
+      NEO4J_PLUGINS: '["apoc"]'
+      # Modest heap: this shares a laptop with Docker, Qdrant and your editor.
+      # Neo4j's default sizing assumes it owns the machine.
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1G
+      NEO4J_server_memory_pagecache_size: 512m
+    ports:
+      - "7474:7474"   # HTTP browser UI
+      - "7687:7687"   # Bolt protocol (the driver connects here)
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+      # Migrations mounted read-only so they can be applied with cypher-shell
+      # from inside the container (guide §5).
+      - ./infra/neo4j:/migrations:ro
+    healthcheck:
+      # Bolt-level check, not just "is the port open" -- Neo4j accepts TCP
+      # connections well before it can answer a query.
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p $${BDA_NEO4J_PASSWORD} 'RETURN 1' || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+
+  qdrant:
+    image: qdrant/qdrant
+    container_name: bda_qdrant
+    ports:
+      - "6333:6333"   # REST
+      - "6334:6334"   # gRPC (the Python client prefers this)
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      # No curl/wget/nc in this image; /dev/tcp is bash-only, so call bash
+      # directly rather than via CMD-SHELL (which is dash here).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  redis:
+    image: redis:7
+    container_name: bda_redis
+    # No `ports` here deliberately: only the Celery worker needs Redis, and it
+    # runs inside this network as redis://redis:6379. See the override file for
+    # the local-development case where the worker runs on the host instead.
+    volumes:
+      - redis_data:/data
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  neo4j_data:
+  neo4j_logs:
+  qdrant_data:
+  redis_data:
