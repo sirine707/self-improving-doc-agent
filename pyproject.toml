@@ -1,0 +1,39 @@
+[project]
+name = "brain-doc-agent"
+version = "0.1.0"
+description = "Self-improving document intelligence agent over SEC material contracts"
+requires-python = ">=3.10"
+
+# Core: config, schemas, and the two datastores. Installed always.
+dependencies = [
+    "pydantic>=2.7",
+    "pydantic-settings>=2.2",
+    "neo4j>=5.20",
+    "qdrant-client>=1.9",
+    "python-json-logger>=2.0",
+    "pyyaml>=6.0",
+]
+
+# Staged extras: install a stage's deps when you reach that stage, so a broken
+# heavy dependency never blocks the whole project.
+[project.optional-dependencies]
+ingestion   = ["unstructured[html]>=0.14", "beautifulsoup4>=4.12", "lxml>=5.2", "pandas>=2.2"]
+agent       = ["langgraph>=0.2", "langchain-core>=0.3", "anthropic>=0.40"]
+review      = ["streamlit>=1.36"]
+propagation = ["celery>=5.4", "redis>=5.0"]
+evals       = ["inspect-ai>=0.3"]
+dev         = ["pytest>=8.2", "ruff>=0.5", "black>=24.4", "dvc>=3.51"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.black]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"

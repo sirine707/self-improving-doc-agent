@@ -1,0 +1,28 @@
+# Structured JSON logging (guide §6: "not print statements").
+# JSON lines are queryable — you can grep a whole ingestion run for
+# doc_id or extractor_model_version, which plain text will not give you.
+version: 1
+disable_existing_loggers: false
+
+formatters:
+  json:
+    "()": pythonjsonlogger.json.JsonFormatter
+    format: "%(asctime)s %(levelname)s %(name)s %(message)s"
+  console:
+    format: "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
+
+handlers:
+  stdout:
+    class: logging.StreamHandler
+    formatter: json
+    stream: ext://sys.stdout
+
+loggers:
+  src:
+    level: DEBUG
+    handlers: [stdout]
+    propagate: false
+
+root:
+  level: INFO
+  handlers: [stdout]
