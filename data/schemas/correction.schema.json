@@ -1,0 +1,164 @@
+{
+  "$defs": {
+    "Citation": {
+      "additionalProperties": false,
+      "description": "One item in an agent's citation trail.\n\nNot in the guide's field table, which lists `agent_citations` without saying\nwhat a citation IS. It has to be structured: Stage 2's scorer checks\n*citation faithfulness*, which means verifying the quoted text actually\nappears at that offset in that node. A free-text citation string cannot be\nchecked mechanically, so the scorer would have nothing to score.",
+      "properties": {
+        "node_id": {
+          "minLength": 1,
+          "title": "Node Id",
+          "type": "string"
+        },
+        "quoted_text": {
+          "minLength": 1,
+          "title": "Quoted Text",
+          "type": "string"
+        },
+        "char_start": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Char Start"
+        },
+        "char_end": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Char End"
+        }
+      },
+      "required": [
+        "node_id",
+        "quoted_text"
+      ],
+      "title": "Citation",
+      "type": "object"
+    },
+    "FailureCategory": {
+      "description": "Why an agent answer needed correcting -- the label that makes Stage 4\nactionable. Without it you know the agent was wrong but not which component\nto fix.",
+      "enum": [
+        "extraction",
+        "resolution",
+        "reasoning"
+      ],
+      "title": "FailureCategory",
+      "type": "string"
+    },
+    "Track": {
+      "description": "Which corpus/domain a record belongs to (guide: two-track architecture).",
+      "enum": [
+        "contracts",
+        "blueprint"
+      ],
+      "title": "Track",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A reviewer's verdict on one agent answer -- the training signal for Stage 4.\n\n`failure_category` is the field that makes this actionable: it routes the\ncorrection to fact-propagation (extraction/resolution errors, fixable in the\ngraph) versus DPO (reasoning errors, fixable only in the model).",
+  "properties": {
+    "case_id": {
+      "minLength": 1,
+      "title": "Case Id",
+      "type": "string"
+    },
+    "track": {
+      "$ref": "#/$defs/Track"
+    },
+    "question": {
+      "minLength": 1,
+      "title": "Question",
+      "type": "string"
+    },
+    "agent_answer": {
+      "title": "Agent Answer",
+      "type": "string"
+    },
+    "agent_citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Agent Citations",
+      "type": "array"
+    },
+    "corrected_answer": {
+      "title": "Corrected Answer",
+      "type": "string"
+    },
+    "corrected_citations": {
+      "items": {
+        "$ref": "#/$defs/Citation"
+      },
+      "title": "Corrected Citations",
+      "type": "array"
+    },
+    "agent_reasoning_trace": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Agent Reasoning Trace"
+    },
+    "corrected_reasoning_trace": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Corrected Reasoning Trace"
+    },
+    "failure_category": {
+      "$ref": "#/$defs/FailureCategory"
+    },
+    "reviewer_id": {
+      "minLength": 1,
+      "title": "Reviewer Id",
+      "type": "string"
+    },
+    "corrected_at": {
+      "format": "date-time",
+      "title": "Corrected At",
+      "type": "string"
+    },
+    "graph_snapshot_id": {
+      "minLength": 1,
+      "title": "Graph Snapshot Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "case_id",
+    "track",
+    "question",
+    "agent_answer",
+    "corrected_answer",
+    "failure_category",
+    "reviewer_id",
+    "graph_snapshot_id"
+  ],
+  "title": "Correction",
+  "type": "object"
+}

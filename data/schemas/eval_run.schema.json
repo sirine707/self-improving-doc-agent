@@ -1,0 +1,86 @@
+{
+  "$defs": {
+    "Track": {
+      "description": "Which corpus/domain a record belongs to (guide: two-track architecture).",
+      "enum": [
+        "contracts",
+        "blueprint"
+      ],
+      "title": "Track",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One eval execution, pinned to the exact code and data that produced it.\n\nThe three version fields together are what make a result reproducible: the\nsame `git_commit_sha` + `dataset_version` + `adapter_version` can be replayed.\nA metric without them is a number in a notebook.",
+  "properties": {
+    "run_id": {
+      "minLength": 1,
+      "title": "Run Id",
+      "type": "string"
+    },
+    "task_name": {
+      "minLength": 1,
+      "title": "Task Name",
+      "type": "string"
+    },
+    "track": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Track"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "model_version": {
+      "minLength": 1,
+      "title": "Model Version",
+      "type": "string"
+    },
+    "adapter_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Adapter Version"
+    },
+    "dataset_version": {
+      "minLength": 1,
+      "title": "Dataset Version",
+      "type": "string"
+    },
+    "git_commit_sha": {
+      "pattern": "^[0-9a-f]{40}$",
+      "title": "Git Commit Sha",
+      "type": "string"
+    },
+    "timestamp": {
+      "format": "date-time",
+      "title": "Timestamp",
+      "type": "string"
+    },
+    "metrics": {
+      "additionalProperties": {
+        "type": "number"
+      },
+      "title": "Metrics",
+      "type": "object"
+    }
+  },
+  "required": [
+    "run_id",
+    "task_name",
+    "model_version",
+    "dataset_version",
+    "git_commit_sha"
+  ],
+  "title": "EvalRun",
+  "type": "object"
+}

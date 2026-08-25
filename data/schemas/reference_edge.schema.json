@@ -1,0 +1,68 @@
+{
+  "$defs": {
+    "ReferenceType": {
+      "enum": [
+        "cites",
+        "supersedes",
+        "amends",
+        "references_detail"
+      ],
+      "title": "ReferenceType",
+      "type": "string"
+    },
+    "ResolutionMethod": {
+      "enum": [
+        "exact",
+        "fuzzy"
+      ],
+      "title": "ResolutionMethod",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A resolved reference from one node to another.\n\n`resolution_method` + `resolution_confidence` exist so a low-confidence\nfuzzy match can be reviewed or filtered later. An unlabeled edge is\nindistinguishable from a certain one, which makes the whole graph suspect.",
+  "properties": {
+    "source_node_id": {
+      "minLength": 1,
+      "title": "Source Node Id",
+      "type": "string"
+    },
+    "target_node_id": {
+      "minLength": 1,
+      "title": "Target Node Id",
+      "type": "string"
+    },
+    "reference_type": {
+      "$ref": "#/$defs/ReferenceType"
+    },
+    "resolution_method": {
+      "$ref": "#/$defs/ResolutionMethod"
+    },
+    "resolution_confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Resolution Confidence",
+      "type": "number"
+    },
+    "resolved_at": {
+      "format": "date-time",
+      "title": "Resolved At",
+      "type": "string"
+    },
+    "resolver_model_version": {
+      "minLength": 1,
+      "title": "Resolver Model Version",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_node_id",
+    "target_node_id",
+    "reference_type",
+    "resolution_method",
+    "resolution_confidence",
+    "resolver_model_version"
+  ],
+  "title": "ReferenceEdge",
+  "type": "object"
+}

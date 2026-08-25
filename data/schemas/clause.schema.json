@@ -1,0 +1,106 @@
+{
+  "additionalProperties": false,
+  "description": "A contract clause/section extracted from HTML.\n\nAnchored by character offsets, NOT bbox/page_number: MCC contracts are\nstyled HTML with no coordinate system, so those fields would be permanently\nnull. `char_start`/`char_end` also happen to match CUAD's `answer_start`\nannotation format, which makes the gold set directly scoreable against\nthese nodes -- a bbox schema could not be scored against CUAD at all.",
+  "properties": {
+    "node_id": {
+      "minLength": 1,
+      "title": "Node Id",
+      "type": "string"
+    },
+    "doc_id": {
+      "minLength": 1,
+      "title": "Doc Id",
+      "type": "string"
+    },
+    "extracted_at": {
+      "format": "date-time",
+      "title": "Extracted At",
+      "type": "string"
+    },
+    "extractor_model_version": {
+      "minLength": 1,
+      "title": "Extractor Model Version",
+      "type": "string"
+    },
+    "confidence_score": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence Score",
+      "type": "number"
+    },
+    "text": {
+      "minLength": 1,
+      "title": "Text",
+      "type": "string"
+    },
+    "char_start": {
+      "minimum": 0,
+      "title": "Char Start",
+      "type": "integer"
+    },
+    "char_end": {
+      "minimum": 0,
+      "title": "Char End",
+      "type": "integer"
+    },
+    "dom_path": {
+      "minLength": 1,
+      "title": "Dom Path",
+      "type": "string"
+    },
+    "section_heading": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Section Heading"
+    },
+    "is_superseded": {
+      "default": false,
+      "title": "Is Superseded",
+      "type": "boolean"
+    },
+    "superseded_by": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Superseded By"
+    },
+    "superseded_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Superseded At"
+    }
+  },
+  "required": [
+    "node_id",
+    "doc_id",
+    "extractor_model_version",
+    "confidence_score",
+    "text",
+    "char_start",
+    "char_end",
+    "dom_path"
+  ],
+  "title": "Clause",
+  "type": "object"
+}

@@ -1,0 +1,87 @@
+{
+  "$defs": {
+    "SheetType": {
+      "description": "Architectural sheet categories (Track B).",
+      "enum": [
+        "floorplan",
+        "framing",
+        "elevation",
+        "electrical",
+        "concrete",
+        "stairs_porch",
+        "bill_of_materials",
+        "other"
+      ],
+      "title": "SheetType",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "One page of an architectural planset, extracted by VLM.\n\n`dimensions` values are inches -- fixed unit, not carried per-value, because\nthe rule engine (src/rules/) compares against ICC thresholds in inches and a\nmixed-unit dict is how you get a stair that passes in cm and fails in inches.",
+  "properties": {
+    "node_id": {
+      "minLength": 1,
+      "title": "Node Id",
+      "type": "string"
+    },
+    "doc_id": {
+      "minLength": 1,
+      "title": "Doc Id",
+      "type": "string"
+    },
+    "extracted_at": {
+      "format": "date-time",
+      "title": "Extracted At",
+      "type": "string"
+    },
+    "extractor_model_version": {
+      "minLength": 1,
+      "title": "Extractor Model Version",
+      "type": "string"
+    },
+    "confidence_score": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence Score",
+      "type": "number"
+    },
+    "sheet_type": {
+      "$ref": "#/$defs/SheetType"
+    },
+    "planset_id": {
+      "minLength": 1,
+      "title": "Planset Id",
+      "type": "string"
+    },
+    "page_number": {
+      "minimum": 1,
+      "title": "Page Number",
+      "type": "integer"
+    },
+    "dimensions": {
+      "additionalProperties": {
+        "type": "number"
+      },
+      "title": "Dimensions",
+      "type": "object"
+    },
+    "callouts": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Callouts",
+      "type": "array"
+    }
+  },
+  "required": [
+    "node_id",
+    "doc_id",
+    "extractor_model_version",
+    "confidence_score",
+    "sheet_type",
+    "planset_id",
+    "page_number"
+  ],
+  "title": "Sheet",
+  "type": "object"
+}

@@ -24,12 +24,31 @@ propagation = ["celery>=5.4", "redis>=5.0"]
 evals       = ["inspect-ai>=0.3"]
 dev         = ["pytest>=8.2", "ruff>=0.5", "black>=24.4", "dvc>=3.51"]
 
+# Import style is pinned deliberately. Without this, setuptools auto-detects
+# "src-layout" and puts src/ on sys.path, so `schemas` AND `src.schemas` both
+# import -- two distinct class objects for the same model, which makes Pydantic
+# isinstance checks fail confusingly. Repo root is the base: `src.schemas`,
+# `config.settings`. config/ lives outside src/, so it must be included too.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*", "config*"]
+namespaces = true
+
 [tool.ruff]
 line-length = 100
 target-version = "py310"
 
+# Explicit rule selection rather than relying on ruff's defaults, which shift
+# between versions -- CI should not start failing because ruff was upgraded.
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "RUF"]
+# C408 (dict() -> {}) is deliberately not selected: keyword-arg dict() in the
+# test fixtures reads better and merges with **overrides cleanly.
+ignore = []
+
 [tool.black]
 line-length = 100
+target-version = ["py310"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

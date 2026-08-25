@@ -2,43 +2,62 @@
 
 **Stack:** Docker (Neo4j, Qdrant, Redis, FastAPI, Celery, Streamlit) running **locally** (Docker Desktop) · Google Colab for GPU (DPO fine-tuning) · Inspect AI for evals · DVC for data versioning
 
+**Two parallel tracks, one shared architecture:** this project proves the same ingestion → agent → correction → learning-loop system works across two genuinely different document types, using the right extraction method for each — deterministic parsing where structure is machine-readable, a VLM where it isn't.
+
+| | **Track A — Contracts** | **Track B — Blueprints** |
+|---|---|---|
+| Raw input | `.htm` SEC contracts (28,817 rows) + 6 stray `.PDF` rows (routed to Track B path) | `.PDF` architectural drawings (not yet pulled) |
+| Extraction | Deterministic HTML parsing (no VLM) | VLM, after PDF→image rasterization |
+| Node type | `Clause` | `Sheet` |
+| Cross-reference example | "Amendment references base agreement" | "Framing detail references floor plan dimensions" |
+| Reasoning question | "Does this policy stack have a coverage gap?" | "Does this stair framing satisfy code?" |
+| Rule engine | — | `src/rules/`, numeric checks against ICC thresholds |
+| Eval backing | CUAD v1, ~13,000 expert labels | handful of manually spot-checked sheets — too small to gate CI |
+| Loop scope | Full: ingestion → agent → corrections → DPO | **Deliberately thin: ingestion + eval only, no DPO** — the eval data doesn't support it yet |
+
+Both tracks share: the same Neo4j graph (different node labels, id-prefixed to avoid collision), the same Qdrant vector index, the same LangGraph agent pattern, the same Streamlit review UI, the same correction schema. Track B stops short of the DPO loop by design — the contrast between tracks is the demonstration, not forced symmetry.
+
 ---
 
 ## Summary — what we're actually doing, step by step
 
-- **Data (done):**
-  - Pulled a slice of the **Material Contracts Corpus** (Stanford MCC) — real SEC contracts (Employment + Services labels, filtered by year/text search) as the raw ingestion corpus, with `metadata.csv` + matching `.htm` documents.
-  - Downloaded **CUAD v1** — 510 expert-labeled contracts, ~13,000 clause annotations — as the gold-labeled eval set.
-  - Versioned both with DVC.
+- **Data:**
+  - **Track A (done, verified):** pulled a slice of the **Material Contracts Corpus** (Stanford MCC) — 28,823 rows in `metadata.csv`. **28,817 are `text/html`; 6 are `application/pdf`** — the 6 PDF rows route to Track B's VLM extraction path, not the HTML parser (log this routing decision explicitly at ingest time; don't silently drop or silently misparse them). Downloaded **CUAD v1** (510 expert-labeled contracts, ~13,000 clause annotations) as the gold-labeled eval set.
+  - **Track B (not started):** identified Medeek Design sample plansets (e.g. `SHOP4824-A6DB`, ~20 real architectural PDF sheets) as the source — nothing downloaded yet. `data/raw/blueprint_samples/` does not exist. This is next up, not done.
+  - Track A data versioned with DVC; Track B to be versioned once pulled.
 
 - **Environment:**
   - Run everything **locally** via Docker Compose (Neo4j, Qdrant, Redis, FastAPI, Celery worker, Streamlit) instead of Codespaces.
   - Reserve **Google Colab** only for the one GPU-bound step: DPO fine-tuning.
 
 - **Stage 1 — Ingestion & cross-reference resolution:**
-  - Define Pydantic schemas for Document, Clause, Reference-edge, Correction, Eval-run.
+  - Define Pydantic schemas for Document (shared base), Clause, Sheet, Reference-edge, Correction, Eval-run — `node_id` prefixed by track (`clause_`/`sheet_`) to avoid cross-label collisions.
   - Write Neo4j constraints/migrations before any writes.
-  - Extract structured elements from MCC contracts (Unstructured.io).
-  - Resolve fuzzy/implicit references via Qdrant embedding search; resolve exact references via Neo4j graph lookup.
-  - Build the first Inspect AI eval task against CUAD v1 to score extraction/resolution accuracy.
+  - **Track A:** parse the 28,817 `.htm` MCC contracts deterministically (Unstructured.io HTML partitioner, or `BeautifulSoup`/`lxml`) — no VLM, since structure is already machine-readable. The 6 stray `application/pdf` rows in the same metadata are explicitly routed to Track B's path, not silently dropped. Follow with an LLM clause classifier (structured output) to label extracted text against the ~41 CUAD-style categories.
+  - **Track B:** rasterize each PDF page to an image (PyMuPDF/pdf2image) first, then run a VLM (GPT-4o / Claude / Qwen2-VL) per page to extract dimensions, callouts, symbols, and cross-sheet references.
+  - **Rule engine (`src/rules/`):** deterministic numeric checks (e.g. stair rise/run) against ICC-sourced thresholds — stores only the specific constants used, not bulk ICC text (copyrighted).
+  - Resolve fuzzy/implicit references via Qdrant embedding search; resolve exact references via Neo4j graph lookup — same resolution logic, both tracks.
+  - Build the first Inspect AI eval tasks: `reference_resolution` (Track A, scored against CUAD v1), `blueprint_extraction` (Track B, scored against manually spot-checked gold sheets — small, not a CI gate), and `rule_engine_checks` (hand-verified pass/fail cases).
 
 - **Stage 2 — Agent reasoning:**
-  - Build a LangGraph agent that traverses the graph, answers questions, and returns a structured citation trail.
+  - Build a LangGraph agent that traverses the graph, answers questions, and returns a structured citation trail — same agent pattern for both tracks, routed to the right node type.
   - Add an Inspect AI scorer for citation faithfulness, not just answer correctness.
 
 - **Stage 3 — Human correction capture:**
-  - Minimal Streamlit review UI where a reviewer approves or corrects an agent answer + citations.
-  - Log corrections in a structured schema, auto-tagged by failure category (extraction / resolution / reasoning).
+  - Minimal Streamlit review UI where a reviewer approves or corrects an agent answer + citations, for either track.
+  - Log corrections in a structured schema, auto-tagged by `track` (contracts/blueprint) and `failure_category` (extraction / resolution / reasoning).
 
-- **Stage 4 — Closed-loop learning:**
+- **Stage 4 — Closed-loop learning (Track A only; Track B stops at ingestion + eval):**
   - **Fact propagation (no training):** on correction, update the graph node and re-run any other case that touched it, via a Redis/Celery worker.
-  - **DPO fine-tuning (Colab, GPU):** export corrections as preference pairs, fine-tune a LoRA adapter with TRL, log to W&B, pull the adapter back.
+  - **DPO fine-tuning (Colab, GPU):** export Track A corrections as preference pairs `(prompt, chosen = corrected reasoning trace, rejected = agent's original trace)`, fine-tune a LoRA adapter with TRL, log to W&B, pull the adapter back. Frame this as the *mechanism demonstrated end-to-end*, not a proven improvement — real correction volume is small, so document a synthetic-correction bootstrap explicitly rather than implying the raw numbers show learning.
   - Regression-eval every past corrected case before promoting a new adapter; shadow-mode test against production before switching over.
+  - **Serve base + DPO-adapted model side by side with vLLM**, and run a before/after comparison on held-out corrected cases — this is the actual demonstrable proof that DPO changed behavior, not just a training-loss curve.
 
 - **Throughout:**
   - Every write goes through a repository layer (never raw Cypher/Qdrant calls scattered in business logic).
   - Every dataset and eval run is versioned and tagged with git commit + dataset version.
   - Inspect AI evals run in CI, not just manually.
+  - Build Track A end-to-end first; only start Track B once Track A's pipeline and eval harness are proven, then reuse the same infrastructure.
 
 ---
 
@@ -55,17 +74,29 @@ brain-doc-agent/
 │   ├── settings.py                   # pydantic-settings, env-driven config
 │   └── logging.yaml
 ├── data/
-│   ├── raw/                          # untouched source docs (gitignored, use DVC)
-│   ├── processed/                    # extracted JSON, versioned
-│   └── schemas/                      # JSON Schema / Pydantic models for every data object
+│   ├── raw/                          # untouched source docs, DVC-tracked
+│   │   ├── mcc_slice/                 # Track A: metadata.csv + documents/{cik}/{accession}/*.htm (+6 PDF rows, routed to Track B path)
+│   │   ├── cuad_v1/                   # Track A eval gold: CUADv1.json, test.json
+│   │   └── blueprint_samples/         # Track B: plans/{planset_id}/*.PDF (Medeek) — NOT YET PULLED
+│   ├── processed/                    # extracted JSON, versioned, per track
+│   └── schemas/                      # JSON Schema / Pydantic models for every data object — src/schemas/*.py is the source, this holds exported JSON Schema
 ├── src/
+│   ├── schemas/                      # Pydantic models: Document (base), Clause, Sheet, ReferenceEdge, Correction, EvalRun
 │   ├── ingestion/                    # Stage 1
-│   ├── agent/                        # Stage 2 (LangGraph)
-│   ├── review/                       # Stage 3 (Streamlit)
-│   ├── training/                     # Stage 4B (DPO scripts, run on Colab)
-│   └── propagation/                  # Stage 4A worker
+│   │   ├── extract_html.py            # Track A — deterministic HTML parsing (28,817 rows)
+│   │   ├── extract_blueprint.py       # Track B — PDF rasterization (PyMuPDF/pdf2image) → VLM extraction per page image; also handles the 6 Track A PDF rows
+│   │   ├── resolve.py                 # shared — fuzzy (Qdrant) + exact (Neo4j) resolution
+│   │   └── graph_repo.py              # shared write layer
+│   ├── rules/                        # deterministic rule engine — numeric code checks (e.g. stair rise/run against ICC text), Track B only for now
+│   ├── agent/                        # Stage 2 (LangGraph) — shared, routes by node type
+│   ├── review/                       # Stage 3 (Streamlit) — shared UI, both tracks
+│   ├── training/                     # Stage 4B (DPO scripts, run on Colab) — shared, tag by track
+│   └── propagation/                  # Stage 4A worker — shared
 ├── evals/
 │   ├── tasks/                        # Inspect AI Task definitions
+│   │   ├── reference_resolution.py    # Track A, scored against CUAD v1 (~13,000 labels)
+│   │   ├── blueprint_extraction.py    # Track B, scored against a small manually spot-checked gold set
+│   │   └── rule_engine_checks.py      # deterministic code-compliance checks, scored against hand-verified pass/fail cases
 │   ├── scorers/
 │   └── datasets/                     # gold-labeled eval sets, versioned
 ├── notebooks/
@@ -84,13 +115,16 @@ Config separated from code, schemas as first-class artifacts, data pipelines ver
 
 | Object | Key fields |
 |---|---|
-| **Document node** | `doc_id, doc_type, source_filename, ingestion_timestamp, version, checksum(sha256), page_count, ocr_confidence, extraction_method` |
-| **Clause/section node** | `node_id, doc_id, page_number, bbox, text, extracted_at, extractor_model_version, confidence_score, is_superseded, superseded_by, superseded_at` |
-| **Reference edge** | `source_node_id, target_node_id, reference_type(cites/supersedes/amends), resolution_method(exact/fuzzy), resolution_confidence, resolved_at, resolver_model_version` |
-| **Correction record** | `case_id, question, agent_answer, agent_citations, corrected_answer, corrected_citations, failure_category, reviewer_id, corrected_at, graph_snapshot_id` |
-| **Eval run** | `run_id, model_version, adapter_version, dataset_version, git_commit_sha, timestamp, metrics{}` |
+| **Document node** | `doc_id, doc_type, track(contracts/blueprint), source_filename, ingestion_timestamp, version, checksum(sha256), page_count, ocr_confidence(nullable — Track A is HTML, no OCR; populated for Track B only), extraction_method` |
+| **Clause node** (Track A) | `node_id(prefixed "clause_"), doc_id, char_start, char_end, section_heading, dom_path, text, extracted_at, extractor_model_version, confidence_score, is_superseded, superseded_by, superseded_at` — no `bbox`/`page_number`: MCC contracts are styled HTML with no coordinate system, those fields would be permanently dead. `char_start`/`char_end` + `dom_path` are the real anchor the citation-faithfulness scorer needs. |
+| **Sheet node** (Track B) | `node_id(prefixed "sheet_"), doc_id, sheet_type(floorplan/framing/elevation/electrical/...), planset_id, extracted_at, extractor_model_version(VLM), confidence_score, dimensions{}, callouts[]` |
+| **Reference edge** | `source_node_id, target_node_id, reference_type(cites/supersedes/amends/references_detail), resolution_method(exact/fuzzy), resolution_confidence, resolved_at, resolver_model_version` |
+| **Correction record** | `case_id, track, question, agent_answer, agent_citations, corrected_answer, corrected_citations, failure_category, reviewer_id, corrected_at, graph_snapshot_id` |
+| **Eval run** | `run_id, track, model_version, adapter_version, dataset_version, git_commit_sha, timestamp, metrics{}` |
 
-Every record carries provenance metadata (who/what produced it, when, with what model version). Write these as `src/schemas/*.py` before any Stage 1 code.
+`node_id` is prefixed by track (`clause_...` / `sheet_...`) rather than relying on separate per-label uniqueness constraints — per-label `IS UNIQUE` constraints in Neo4j only guarantee uniqueness *within* that label, so an unprefixed id could collide across `Clause` and `Sheet` if reference edges ever resolve by raw `node_id` across tracks. Prefixing closes that gap cheaply.
+
+Every record carries provenance metadata (who/what produced it, when, with what model version). Write these as `src/schemas/*.py` before any Stage 1 code — `Document` is the shared base; `Clause` and `Sheet` both reference it.
 
 ---
 
@@ -155,10 +189,17 @@ Run locally: `docker compose up` from the repo root. This is the entire non-GPU 
 ```bash
 dvc init
 dvc remote add -d storage <s3-or-gdrive-bucket>
-dvc add data/raw data/processed evals/datasets
-git add data/raw.dvc data/processed.dvc .gitignore
+
+# Track A
+dvc add data/raw/mcc_slice data/raw/cuad_v1
+# Track B
+dvc add data/raw/blueprint_samples
+
+dvc add data/processed evals/datasets
+git add data/raw/*.dvc data/processed.dvc .gitignore
+git commit -m "version raw data: MCC slice, CUAD v1, Medeek blueprint samples"
 ```
-Ties every eval run and training run to a specific dataset version (`eval_run.dataset_version` in the schema references this).
+Ties every eval run and training run to a specific dataset version (`eval_run.dataset_version` in the schema references this). **Note:** Medeek plansets are copyrighted sample drawings, free to view/use for a portfolio project but not for public redistribution — keep `blueprint_samples` on a private DVC remote, not pushed to public repo files.
 
 ---
 
@@ -168,8 +209,14 @@ Don't create nodes ad hoc from Python — write explicit constraint/index migrat
 
 ```cypher
 -- infra/neo4j/001_init.cypher
+-- node_id is prefixed by track ("clause_...", "sheet_...") at write time in graph_repo.py —
+-- per-label constraints below only guarantee uniqueness WITHIN a label; the prefix convention
+-- is what prevents a collision if reference edges ever resolve node_id across labels.
 CREATE CONSTRAINT node_id_unique IF NOT EXISTS FOR (n:Clause) REQUIRE n.node_id IS UNIQUE;
 CREATE INDEX doc_id_idx IF NOT EXISTS FOR (n:Clause) ON (n.doc_id);
+
+CREATE CONSTRAINT sheet_id_unique IF NOT EXISTS FOR (n:Sheet) REQUIRE n.node_id IS UNIQUE;
+CREATE INDEX sheet_planset_idx IF NOT EXISTS FOR (n:Sheet) ON (n.planset_id);
 ```
 Run on container startup via a small init script. Schema-as-code, not implicit.
 
@@ -177,9 +224,31 @@ Run on container startup via a small init script. Schema-as-code, not implicit.
 
 ## 6. Stage 1 — Ingestion
 
-- `src/ingestion/extract.py` (Unstructured.io + VLM calls), `src/ingestion/resolve.py` (fuzzy resolution via Qdrant).
+**Track A (contracts) — deterministic, no VLM, with one explicit exception:**
+- `src/ingestion/extract_html.py` — parse the 28,817 `text/html` MCC rows with Unstructured.io's HTML partitioner (or `BeautifulSoup`/`lxml`). Structure is already machine-readable; a VLM call here would be slower, costlier, and less accurate than direct parsing.
+- The **6 `application/pdf` rows** in `metadata.csv` are not HTML and do not go through this parser — route them to `extract_blueprint.py` instead, and log the routing decision (`doc_type: application/pdf → routed to VLM path`) so it's an auditable choice, not a silent drop.
+- Follow with an LLM clause classifier (structured output via `instructor`/Pydantic) to label extracted paragraphs against the ~41 CUAD-style clause categories — this is the genuinely learned step, not the parsing.
+
+**Track B (blueprints) — VLM required, plus a rasterization pre-step:**
+- `src/ingestion/extract_blueprint.py`:
+  1. **Rasterize** each PDF page to an image first (`PyMuPDF`/`fitz` or `pdf2image` — add as an explicit dependency; VLMs take images, not raw PDF bytes).
+  2. Call a VLM (GPT-4o / Claude / Qwen2-VL) on each page image to extract dimensions, symbols, and callout text as structured JSON.
+- Also handles the 6 misrouted PDF rows from Track A above.
+
+**Shared:**
+- `src/ingestion/resolve.py` — fuzzy resolution via Qdrant embedding search (vague/implicit references), exact resolution via Neo4j graph lookup (explicit IDs/citations). Same logic serves both tracks.
 - Structured JSON logging (`logging.yaml`) — not print statements.
-- Write to Neo4j/Qdrant only through a repository layer (`src/ingestion/graph_repo.py`) — never raw Cypher scattered through business logic. Keeps the propagation worker (Stage 4A) reusable.
+- Write to Neo4j/Qdrant only through a repository layer (`src/ingestion/graph_repo.py`) — never raw Cypher scattered through business logic. Keeps the propagation worker (Stage 4A) reusable across both tracks.
+
+---
+
+## 6b. Rule engine — deterministic checks (give it a home, don't leave it implied)
+
+The comparison table promises "deterministic numeric code checks (e.g. stair rise/run)" — that needs an actual owner or it's a promise the repo doesn't keep.
+
+- `src/rules/` — plain Python functions checking extracted `Sheet` dimensions against numeric thresholds (e.g. stair rise ≤ 7.75", tread depth ≥ 10"), not an LLM call. Source the thresholds from ICC I-Code text.
+- `evals/tasks/rule_engine_checks.py` — Inspect AI task scoring these functions against a small set of hand-verified pass/fail cases (you determine the correct answer manually, then check the function agrees).
+- **ICC I-Codes are copyrighted**, more restrictively than the Medeek drawings — free to read on codes.iccsafe.org, not free to redistribute. Store only the specific numeric thresholds you actually use (as constants in `src/rules/`, with a comment citing the section), not bulk copies of the code text, in `data/raw/`.
 
 ---
 
@@ -188,8 +257,9 @@ Run on container startup via a small init script. Schema-as-code, not implicit.
 ```bash
 pip install inspect-ai
 ```
-- `evals/tasks/reference_resolution.py` — run against the DVC-versioned gold set.
-- Log results with `run_id` + `git_commit_sha` + `dataset_version` attached.
+- `evals/tasks/reference_resolution.py` — Track A, run against the DVC-versioned CUAD v1 gold set.
+- `evals/tasks/blueprint_extraction.py` — Track B, run against a small manually spot-checked gold set (pick a few Medeek sheets, hand-verify dimensions/callouts).
+- Log results with `run_id` + `track` + `git_commit_sha` + `dataset_version` attached.
 - Wire into a GitHub Action so eval runs automatically on every PR touching `src/ingestion/` — eval as a CI gate, not a manual notebook check.
 
 ---
@@ -209,18 +279,49 @@ Celery worker consuming from Redis, triggered on correction submission, re-queri
 
 ## 10. Stage 4B — DPO training on Colab
 
+**Frame this honestly, in the repo and out loud:** this stage demonstrates the *closed-loop mechanism* — export → train → regression-eval → gated promotion, fully wired and reproducible — not a claimed accuracy improvement. Real correction volume from a single reviewer clicking through Streamlit will be dozens of examples, not thousands; DPO on ~50 pairs is noise, not learning, and shouldn't be presented as "the model got better." Document a synthetic-correction bootstrap (deliberately perturb some agent answers, have a stronger LLM or you play reviewer) to reach a volume where the loop is at least exercised end-to-end, and say so explicitly rather than implying the small real sample proves improvement.
+
+**Track asymmetry is expected, not a flaw to hide:** Track A has CUAD's ~13,000 expert labels backing its eval; Track B's eval is a handful of manually spot-checked sheets — too small to gate CI or reliably detect regression. Given that, **Track B can stay deliberately thin: extraction + eval only, no DPO.** The contrast between tracks (deterministic parsing vs. VLM, and Track A's full loop vs. Track B's ingestion-only scope) is itself the demonstration of judgment — don't force symmetry that the eval data doesn't support.
+
+DPO fine-tunes the **agent's reasoning model only** — extraction (Track A's HTML parser, Track B's VLM) stays frozen. If you do run DPO, source corrections from Track A (where you have real eval backing to check against via regression-eval), tagged by track in the export so scope is explicit either way.
+
 ```bash
 # Locally
-python src/training/export_dpo_dataset.py --out data/processed/dpo_pairs_v1.jsonl
-dvc add data/processed/dpo_pairs_v1.jsonl && git commit -m "dpo dataset v1"
+python src/training/export_dpo_dataset.py --out data/processed/dpo_pairs_v1.jsonl --track contracts
+dvc add data/processed/dpo_pairs_v1.jsonl && git commit -m "dpo dataset v1 (contracts track, includes synthetic bootstrap — see README note on volume)"
 ```
-Push to the DVC remote. In `notebooks/colab_dpo_training.ipynb`, pull that exact versioned file, run TRL `DPOTrainer` with LoRA, log to W&B, push the adapter to a private HF Hub repo (or back to DVC) tagged with the dataset version it came from.
+Push to the DVC remote. In `notebooks/colab_dpo_training.ipynb`, pull that exact versioned file, run TRL `DPOTrainer` with LoRA, log to W&B, push the adapter to a private HF Hub repo (or back to DVC) tagged with the dataset version and track it came from.
 
 ---
 
 ## 11. Regression + shadow-mode eval
 
 Back on your local machine: pull the adapter, point `agent_solver` at it (temporary vLLM endpoint on Colab/RunPod, or CPU for a small quantized test). Run `regression_eval` and shadow-mode comparison through Inspect AI, gate promotion on results.
+
+---
+
+## 11b. Serve the DPO adapter with vLLM — the actual "DPO in action" demo
+
+This is the step that makes DPO *visible*, not just a training log. Without this, the adapter is just a file — this is what proves it changed behavior.
+
+**Serve base model + adapter side by side:**
+```bash
+# Base model, port 8001
+vllm serve <base-model-id> --port 8001
+
+# DPO-adapted model, port 8002 (LoRA adapter loaded on top of the same base)
+vllm serve <base-model-id> --enable-lora --lora-modules dpo-v1=./adapters/dpo_pairs_v1 --port 8002
+```
+Both can run locally if your GPU has room, or both on Colab/RunPod during the demo session — doesn't need to be permanent infrastructure, just needs to be live when you show it.
+
+**Build a small before/after script** (`src/training/demo_before_after.py`):
+- Take 5–10 held-out cases from the regression-eval set where the *base* model got it wrong and the *corrected* answer is known.
+- Query both endpoints (base on :8001, adapted on :8002) with the same question.
+- Print side by side: question → base answer + citations → adapted answer + citations → ground truth. This is the artifact that actually answers "did DPO do anything."
+
+**Wire it into the FastAPI layer** so the agent can be pointed at either endpoint via config (`AGENT_MODEL_ENDPOINT=base` vs `AGENT_MODEL_ENDPOINT=dpo-v1`) — lets you flip between base and fine-tuned in the same running system, not just in a standalone script, which is a stronger demo than a notebook comparison.
+
+**What this proves, honestly:** on a small correction set, does the adapter fix the specific errors it was trained on (regression eval) without breaking things it got right before (no regression)? That's a real, defensible claim — "generally better" isn't, given the data volume. Keep the demo framed as the former.
 
 ---
 
@@ -235,14 +336,25 @@ GitHub Actions: on push, run unit tests + Inspect eval suite (non-GPU tasks) + l
 | Layer | Tool |
 |---|---|
 | Orchestration | LangGraph |
-| Document extraction | Unstructured.io / LlamaParse + VLM (GPT-4o / Claude / Qwen2-VL) |
+| Document extraction — Track A (contracts) | Unstructured.io HTML partitioner / `BeautifulSoup` (deterministic, no VLM) + LLM clause classifier |
+| Document extraction — Track B (blueprints) | `PyMuPDF`/`pdf2image` (rasterize PDF→image) → VLM (GPT-4o / Claude / Qwen2-VL) |
+| Rule engine | Plain Python (`src/rules/`), thresholds sourced from ICC I-Codes (constants only, not bulk text — copyrighted) |
 | Graph storage | Neo4j |
 | Vector storage | Qdrant |
 | Queue | Redis + Celery |
-| Fine-tuning | Hugging Face TRL (`DPOTrainer`, LoRA via `peft`) |
+| Fine-tuning | Hugging Face TRL (`DPOTrainer`, LoRA via `peft`) — Track A reasoning model only |
 | Eval harness | Inspect AI |
 | Experiment tracking | Weights & Biases |
-| Serving | vLLM + FastAPI |
+| Serving | vLLM (base + LoRA adapter, dual endpoints for before/after) + FastAPI |
 | Data versioning | DVC |
 | Dev environment | Local machine, Docker Desktop (Docker Compose) |
 | GPU compute | Google Colab |
+
+## Data sources
+
+| Track | Source | What it is | Access | Status |
+|---|---|---|---|---|
+| A — raw corpus | Material Contracts Corpus (Stanford) | Real SEC Exhibit 10 contracts, metadata + `.htm` (28,817 rows) + `.PDF` (6 rows) | mcc.law.stanford.edu, bulk download | ✅ downloaded, DVC-tracked |
+| A — eval gold | CUAD v1 | 510 contracts, ~13,000 expert clause labels | github.com/The-Atticus-Project/cuad | ✅ downloaded, DVC-tracked |
+| B — raw corpus | Medeek Design sample plansets | ~20 real architectural PDF sheets per planset | design.medeek.com/plansets/.../PDF/ (open directory listing) | ⬜ not yet downloaded |
+| B — code text | ICC I-Codes | Free-to-read IBC/IRC/etc. text for rule-engine thresholds | codes.iccsafe.org | ⬜ not pulled — **copyrighted, do not bulk-store**; extract only the specific numeric constants used, cite the section, keep the source text off-repo |

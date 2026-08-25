@@ -1,0 +1,107 @@
+{
+  "$defs": {
+    "DocType": {
+      "description": "Source media type, mirroring MCC metadata.csv `content_type` values.",
+      "enum": [
+        "text/html",
+        "application/pdf"
+      ],
+      "title": "DocType",
+      "type": "string"
+    },
+    "ExtractionMethod": {
+      "description": "How a document's content was recovered.\n\nDeliberately ORTHOGONAL to Track. The 6 `application/pdf` rows inside the\nMCC (contracts) corpus are Track A by domain but must be extracted with the\nVLM path -- so `track=contracts, extraction_method=vlm` is a valid, expected\ncombination. Collapsing these two fields into one would make those 6 rows\nunrepresentable, which is exactly how they end up silently dropped.",
+      "enum": [
+        "html_partitioner",
+        "vlm"
+      ],
+      "title": "ExtractionMethod",
+      "type": "string"
+    },
+    "Track": {
+      "description": "Which corpus/domain a record belongs to (guide: two-track architecture).",
+      "enum": [
+        "contracts",
+        "blueprint"
+      ],
+      "title": "Track",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "description": "The shared base record both Clause and Sheet hang off of.\n\n`checksum` is what makes re-ingestion idempotent: same bytes -> same\nchecksum -> skip. Without it, a re-run silently duplicates every node.",
+  "properties": {
+    "doc_id": {
+      "minLength": 1,
+      "title": "Doc Id",
+      "type": "string"
+    },
+    "doc_type": {
+      "$ref": "#/$defs/DocType"
+    },
+    "track": {
+      "$ref": "#/$defs/Track"
+    },
+    "source_filename": {
+      "minLength": 1,
+      "title": "Source Filename",
+      "type": "string"
+    },
+    "ingestion_timestamp": {
+      "format": "date-time",
+      "title": "Ingestion Timestamp",
+      "type": "string"
+    },
+    "version": {
+      "default": 1,
+      "minimum": 1,
+      "title": "Version",
+      "type": "integer"
+    },
+    "checksum": {
+      "pattern": "^[0-9a-f]{64}$",
+      "title": "Checksum",
+      "type": "string"
+    },
+    "extraction_method": {
+      "$ref": "#/$defs/ExtractionMethod"
+    },
+    "page_count": {
+      "anyOf": [
+        {
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Page Count"
+    },
+    "ocr_confidence": {
+      "anyOf": [
+        {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Ocr Confidence"
+    }
+  },
+  "required": [
+    "doc_id",
+    "doc_type",
+    "track",
+    "source_filename",
+    "checksum",
+    "extraction_method"
+  ],
+  "title": "Document",
+  "type": "object"
+}
