@@ -1,2 +1,6 @@
 [cache]
     type = "reflink,hardlink,symlink,copy"
+[core]
+    remote = gdrive
+['remote "gdrive"']
+    url = gdrive://1Soiff1mQE6gl9JdH8oDoRzyLm8pjIia7
