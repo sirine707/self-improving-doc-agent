@@ -56,7 +56,7 @@ def main() -> None:
 
     with GraphRepo() as repo:
         if args.wipe:
-            repo._run("MATCH (n) DETACH DELETE n")
+            repo.wipe()
             log.warning("graph wiped before load")
 
         total = 0

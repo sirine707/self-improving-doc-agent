@@ -185,6 +185,27 @@ class GraphRepo:
             props=_props(edge),
         )
 
+    def wipe(self, batch_size: int = 10_000) -> None:
+        """Delete every node and relationship, in batches.
+
+        A plain `MATCH (n) DETACH DELETE n` is ONE transaction holding every
+        deletion in memory. At 186k nodes that exceeded Neo4j's transaction
+        memory limit outright:
+
+            MemoryPoolOutOfMemoryError: The allocation of an extra 2.0 MiB would
+            use more than the limit 716.8 MiB. dbms.memory.transaction.total.max
+
+        CALL { ... } IN TRANSACTIONS commits each batch separately, so peak
+        memory stays flat regardless of graph size. It must run as an implicit
+        (auto-commit) transaction, which session.run provides.
+
+        Destructive by design -- only the loader's --wipe flag calls it.
+        """
+        self._run(f"""
+            MATCH (n)
+            CALL (n) {{ DETACH DELETE n }} IN TRANSACTIONS OF {batch_size} ROWS
+            """)
+
     # --- reads -------------------------------------------------------------
 
     def get_clause(self, node_id: str) -> Clause | None:
