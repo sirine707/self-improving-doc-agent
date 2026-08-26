@@ -206,6 +206,47 @@ class GraphRepo:
             CALL (n) {{ DETACH DELETE n }} IN TRANSACTIONS OF {batch_size} ROWS
             """)
 
+    def save_reference_edges(self, edges: list[ReferenceEdge]) -> int:
+        """Batch write via UNWIND -- one round trip instead of one per edge.
+
+        The unbatched version took 9 minutes to write 10,317 edges at 5% CPU:
+        essentially all of it was network round trips to Neo4j, not work.
+        """
+        if not edges:
+            return 0
+        rows = [
+            {
+                "source_node_id": e.source_node_id,
+                "target_node_id": e.target_node_id,
+                "reference_type": e.reference_type.value,
+                "props": _props(e),
+            }
+            for e in edges
+        ]
+        self._run(
+            """
+            UNWIND $rows AS row
+            MATCH (source {node_id: row.source_node_id})
+            MATCH (target {node_id: row.target_node_id})
+            MERGE (source)-[r:REFERENCES {reference_type: row.reference_type}]->(target)
+            SET r += row.props
+            """,
+            rows=rows,
+        )
+        return len(edges)
+
+    def delete_reference_edges(self) -> None:
+        """Drop every REFERENCES edge, leaving nodes intact.
+
+        Resolution is re-runnable: the resolver changes far more often than the
+        extractor, and re-resolving should not mean re-loading 103k clauses.
+        Batched for the same reason wipe() is.
+        """
+        self._run("""
+            MATCH ()-[r:REFERENCES]->()
+            CALL (r) { DELETE r } IN TRANSACTIONS OF 10000 ROWS
+            """)
+
     # --- reads -------------------------------------------------------------
 
     def get_clause(self, node_id: str) -> Clause | None:
