@@ -51,7 +51,14 @@ class Settings(BaseSettings):
     # --- Redis / Celery ---
     redis_url: str = "redis://localhost:6379/0"
 
-    # --- Model providers ---
+    # --- Hugging Face: the model provider actually in use ---
+    # SecretStr so the token can never be printed by an accidental log of
+    # settings -- it renders as ********** (see the smoke check below).
+    hf_token: SecretStr = SecretStr("")
+    hf_embedding_model: str = "BAAI/bge-small-en-v1.5"
+    hf_classifier_model: str = "Rakib/roberta-base-on-cuad"
+
+    # --- Other providers, kept for optionality; unused on the HF path ---
     anthropic_api_key: SecretStr = SecretStr("")
     openai_api_key: SecretStr = SecretStr("")
 
@@ -65,6 +72,12 @@ class Settings(BaseSettings):
     @property
     def is_prod(self) -> bool:
         return self.app_env is AppEnv.prod
+
+    @property
+    def has_hf_token(self) -> bool:
+        """Callers check this and fail with a clear message, rather than letting
+        the Hugging Face client raise a 401 deep inside a batch job."""
+        return bool(self.hf_token.get_secret_value())
 
 
 @lru_cache
