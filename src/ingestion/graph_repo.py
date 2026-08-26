@@ -21,7 +21,7 @@ WHAT THIS LAYER ASSUMES
     src.schemas, not dicts, so the validation happened at construction. This
     matters because Neo4j Community Edition cannot enforce required properties
     (Enterprise-only), making these models the only guard against half-formed
-    nodes reaching the graph.
+    nodes reaching the graph
 """
 
 from __future__ import annotations

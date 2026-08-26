@@ -14,9 +14,11 @@ from src.ingestion.extract_html import (
     doc_id_for,
     extract,
     extract_heading,
+    flatten_line_breaks,
     is_noise,
     iter_leaf_blocks,
     normalize,
+    split_block_text,
     strip_sec_wrapper,
 )
 
@@ -141,3 +143,57 @@ def test_extract_a_real_contract():
     # No clause text repeats within one document -- the nesting bug, on real input.
     long_texts = [c.text for c in ex.clauses if len(c.text) > 80]
     assert len(long_texts) == len(set(long_texts))
+
+
+# 8.4% of the corpus lays text out with <br> instead of block tags. One sampled
+# file had 724 <br> against 118 <p>.
+BR_SAMPLE = """<html><body>
+  <p>1. Term . One year.<br/>2. Salary . Paid monthly.<br/>3. Notices . In writing.</p>
+</body></html>
+"""
+
+
+def test_br_splits_one_block_into_several_clauses():
+    """Without this, a whole contract inside a single <p> full of <br> collapsed
+    into one clause averaging 11,434 characters -- an offset into which points at
+    a whole section rather than a provision."""
+    soup = BeautifulSoup(BR_SAMPLE, "lxml")
+    flatten_line_breaks(soup)
+    blocks = list(iter_leaf_blocks(soup))
+    pieces = [piece for el in blocks for piece in split_block_text(el)]
+    assert len(pieces) == 3, pieces
+    assert pieces[0].startswith("1. Term")
+    assert pieces[1].startswith("2. Salary")
+    assert pieces[2].startswith("3. Notices")
+
+
+def test_br_split_clauses_get_distinct_offsets(tmp_path):
+    """Several clauses may share a dom_path when one block was split at <br>;
+    the offsets are what keep them distinct."""
+    f = tmp_path / "br.htm"
+    f.write_text(BR_SAMPLE)
+    ex = extract(f, "doc_br", {})
+    spans = [(c.char_start, c.char_end) for c in ex.clauses]
+    assert len(spans) == len(set(spans)), "two clauses share a position"
+    assert len({c.node_id for c in ex.clauses}) == len(ex.clauses)
+    for c in ex.clauses:
+        assert ex.canonical_text[c.char_start : c.char_end] == c.text
+
+
+def test_repeated_text_within_a_document_is_allowed(tmp_path):
+    """Identical text at two positions is real contract content, not a parse
+    bug -- observed in a severance policy stating the same condition for two
+    executive tiers. Position is what makes them distinct clauses.
+    """
+    f = tmp_path / "rep.htm"
+    f.write_text(
+        "<html><body><div><p>Executive shall be paid severance equal to one year "
+        "of base salary upon a qualifying termination.</p></div>"
+        "<div><p>Executive shall be paid severance equal to one year "
+        "of base salary upon a qualifying termination.</p></div></body></html>"
+    )
+    ex = extract(f, "doc_rep", {})
+    texts = [c.text for c in ex.clauses]
+    assert len(texts) == 2
+    assert texts[0] == texts[1]
+    assert ex.clauses[0].char_start != ex.clauses[1].char_start

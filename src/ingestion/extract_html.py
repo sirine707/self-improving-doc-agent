@@ -46,7 +46,7 @@ from src.schemas import (
 
 # Bumped whenever parsing logic changes, and stamped onto every node it
 # produces. This is what makes a bad extraction traceable to its cause later.
-EXTRACTOR_VERSION = "extract_html@0.1.0"
+EXTRACTOR_VERSION = "extract_html@0.2.0"  # 0.2.0: split blocks at <br>
 
 MCC_ROOT = settings.raw_dir / "mcc_slice"
 METADATA_CSV = MCC_ROOT / "metadata.csv"
@@ -183,6 +183,35 @@ def extract_heading(text: str) -> str | None:
     return None
 
 
+# Sentinel marking a <br>. Inserted before text extraction so a block can be
+# split on line breaks, then discarded by normalize().
+BR_MARK = "\n"
+
+
+def flatten_line_breaks(soup: BeautifulSoup) -> None:
+    """Turn every <br> into a newline in the text stream.
+
+    WHY: 8.4% of this corpus (84 of 1000 sampled documents) lays out contract
+    text with <br> rather than block tags -- one file had 724 <br> against 118
+    <p>. Splitting only on block elements collapsed those whole documents into a
+    couple of clauses averaging 11,434 characters each, which destroys citation
+    granularity: an offset into an 11k-character "clause" points at a whole
+    section, not a provision.
+    """
+    for br in soup.find_all("br"):
+        br.replace_with(BR_MARK)
+
+
+def split_block_text(el: Tag) -> list[str]:
+    """Text of one leaf block, split at <br> boundaries.
+
+    Splitting happens BEFORE normalize(), because normalize collapses all
+    whitespace and would erase the line breaks we are splitting on.
+    """
+    raw = el.get_text(" ", strip=False)
+    return [piece for piece in (normalize(p) for p in raw.split(BR_MARK)) if piece]
+
+
 @dataclass
 class Extraction:
     document: Document
@@ -198,6 +227,7 @@ def extract(path: Path, doc_id: str, source_metadata: dict) -> Extraction:
     raw_bytes = path.read_bytes()
     checksum = hashlib.sha256(raw_bytes).hexdigest()
     soup = BeautifulSoup(strip_sec_wrapper(raw_bytes.decode("utf-8", "replace")), "lxml")
+    flatten_line_breaks(soup)
 
     document = Document(
         doc_id=doc_id,
@@ -216,33 +246,35 @@ def extract(path: Path, doc_id: str, source_metadata: dict) -> Extraction:
     separator = "\n\n"
 
     for el in iter_leaf_blocks(soup):
-        text = normalize(el.get_text(" ", strip=True))
-        if not text or is_noise(text):
-            continue
+        for text in split_block_text(el):
+            if is_noise(text):
+                continue
 
-        if heading := extract_heading(text):
-            current_heading = heading
+            if heading := extract_heading(text):
+                current_heading = heading
 
-        start = cursor
-        end = start + len(text)
-        pieces.append(text)
-        cursor = end + len(separator)
+            start = cursor
+            end = start + len(text)
+            pieces.append(text)
+            cursor = end + len(separator)
 
-        clauses.append(
-            Clause(
-                node_id=f"clause_{doc_id}_{len(clauses):04d}",
-                doc_id=doc_id,
-                text=text,
-                char_start=start,
-                char_end=end,
-                dom_path=dom_path(el),
-                section_heading=current_heading,
-                # Deterministic parsing: there is no model uncertainty to report.
-                # A VLM extraction would carry a real score here.
-                confidence_score=1.0,
-                extractor_model_version=EXTRACTOR_VERSION,
+            clauses.append(
+                Clause(
+                    node_id=f"clause_{doc_id}_{len(clauses):04d}",
+                    doc_id=doc_id,
+                    text=text,
+                    char_start=start,
+                    char_end=end,
+                    # Several clauses can share a dom_path when one block was
+                    # split at <br>; the char offsets keep them distinct.
+                    dom_path=dom_path(el),
+                    section_heading=current_heading,
+                    # Deterministic parsing: no model uncertainty to report.
+                    # A VLM extraction would carry a real score here.
+                    confidence_score=1.0,
+                    extractor_model_version=EXTRACTOR_VERSION,
+                )
             )
-        )
 
     canonical_text = separator.join(pieces)
 
