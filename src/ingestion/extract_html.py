@@ -46,7 +46,7 @@ from src.schemas import (
 
 # Bumped whenever parsing logic changes, and stamped onto every node it
 # produces. This is what makes a bad extraction traceable to its cause later.
-EXTRACTOR_VERSION = "extract_html@0.2.0"  # 0.2.0: split blocks at <br>
+EXTRACTOR_VERSION = "extract_html@0.3.0"  # 0.3.0: rejoin <br> line wraps
 
 MCC_ROOT = settings.raw_dir / "mcc_slice"
 METADATA_CSV = MCC_ROOT / "metadata.csv"
@@ -202,14 +202,53 @@ def flatten_line_breaks(soup: BeautifulSoup) -> None:
         br.replace_with(BR_MARK)
 
 
+# A piece that ends in terminal punctuation (optionally followed by a closing
+# quote or bracket) finished a sentence. Anything else was cut mid-sentence.
+SENTENCE_END_RE = re.compile(r"[.;:!?][)\"\u201d\u2019\']*$")
+
+# A piece that starts a new provision: "3.", "(a)", "(iv)", "SECTION 4",
+# "ARTICLE II". Such a piece begins a clause even if the previous line did not
+# end in punctuation.
+NEW_PROVISION_RE = re.compile(
+    r"^(?:\d{1,2}\.\s|\([a-zA-Z0-9]{1,4}\)\s|(?:ARTICLE|SECTION)\s)",
+)
+
+
 def split_block_text(el: Tag) -> list[str]:
-    """Text of one leaf block, split at <br> boundaries.
+    """Text of one leaf block, split at <br> boundaries, then re-joined where
+    the <br> was a line WRAP rather than a paragraph break.
+
+    WHY THE RE-JOIN: <br> is ambiguous in this corpus. Some documents use it to
+    separate provisions; others use it to wrap a single sentence for visual
+    layout. Splitting on it blindly shattered 53% of clauses mid-sentence --
+    four consecutive "clauses" sharing one dom_path that read
+    "...in the event Employee violates any of" / "Employee's restrictions or
+    obligations under this Agreement, the Company shall be entitled..." -- one
+    provision cut into fragments, each useless as a citation target.
+
+    Note this was INVISIBLE in the chars-per-clause metric, which improved as
+    quality collapsed: the metric rewarded splitting. It only showed up on
+    reading actual consecutive clauses.
+
+    Rule: join a piece onto the previous one unless the previous piece ended a
+    sentence, or this piece opens a new numbered/lettered provision.
 
     Splitting happens BEFORE normalize(), because normalize collapses all
-    whitespace and would erase the line breaks we are splitting on.
+    whitespace and would erase the line breaks being split on.
     """
     raw = el.get_text(" ", strip=False)
-    return [piece for piece in (normalize(p) for p in raw.split(BR_MARK)) if piece]
+    pieces = [piece for piece in (normalize(p) for p in raw.split(BR_MARK)) if piece]
+
+    merged: list[str] = []
+    for piece in pieces:
+        continues_previous = (
+            merged and not SENTENCE_END_RE.search(merged[-1]) and not NEW_PROVISION_RE.match(piece)
+        )
+        if continues_previous:
+            merged[-1] = f"{merged[-1]} {piece}"
+        else:
+            merged.append(piece)
+    return merged
 
 
 @dataclass

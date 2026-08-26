@@ -197,3 +197,47 @@ def test_repeated_text_within_a_document_is_allowed(tmp_path):
     assert len(texts) == 2
     assert texts[0] == texts[1]
     assert ex.clauses[0].char_start != ex.clauses[1].char_start
+
+
+def _pieces(html: str) -> list[str]:
+    soup = BeautifulSoup(html, "lxml")
+    flatten_line_breaks(soup)
+    return split_block_text(soup.find("p"))
+
+
+def test_br_used_as_line_wrap_is_rejoined():
+    """<br> is ambiguous: sometimes a provision separator, sometimes a visual
+    line wrap. Splitting blindly shattered 53% of clauses mid-sentence -- one
+    provision became four fragments sharing a dom_path, each useless as a
+    citation target. Join unless the previous piece ended a sentence.
+    """
+    out = _pieces(
+        "<p>Employee covenants and agrees that in the event Employee violates any of<br/>"
+        "Employee's restrictions under this Agreement, the Company shall be entitled.</p>"
+    )
+    assert len(out) == 1
+    assert out[0].endswith("shall be entitled.")
+
+
+def test_br_between_finished_sentences_still_splits():
+    out = _pieces("<p>1. Term . One year.<br/>2. Salary . Paid monthly.</p>")
+    assert len(out) == 2
+
+
+def test_new_provision_splits_even_without_terminal_punctuation():
+    """A lettered or numbered marker opens a provision, so it splits even when
+    the preceding line did not end in punctuation."""
+    out = _pieces("<p>(a) First point continues here<br/>(b) Second point here</p>")
+    assert len(out) == 2
+    assert out[0].startswith("(a)")
+    assert out[1].startswith("(b)")
+
+
+def test_underlong_documents_stay_split(tmp_path):
+    """Regression guard in the other direction: the rejoin must not undo the
+    <br> fix and collapse a <br>-laid-out document back into one clause."""
+    body = "<br/>".join(f"{i}. Provision {i} . Text for provision {i}." for i in range(1, 21))
+    f = tmp_path / "brdoc.htm"
+    f.write_text(f"<html><body><p>{body}</p></body></html>")
+    ex = extract(f, "doc_many_br", {})
+    assert len(ex.clauses) == 20
