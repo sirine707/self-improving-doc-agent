@@ -1,0 +1,6 @@
+outs:
+- md5: fd785319229bd4b069af1393d95fd759.dir
+  size: 2744005979
+  nfiles: 28828
+  hash: md5
+  path: mcc_slice

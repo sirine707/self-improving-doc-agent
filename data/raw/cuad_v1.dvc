@@ -1,0 +1,6 @@
+outs:
+- md5: 8acef637c2ebab2977cbbe4ef4c336fa.dir
+  size: 88152453
+  nfiles: 4
+  hash: md5
+  path: cuad_v1
