@@ -1,0 +1,385 @@
+"""Track A extraction: SEC .htm contracts -> validated Document + Clause objects.
+
+WHY THIS IS NOT A VLM (guide §6)
+    These files are machine-readable HTML with real markup. A vision model would
+    be slower, cost money per page, and be *less* accurate than reading the tags
+    directly. The VLM is reserved for Track B, where the source is a drawing.
+
+WHY BeautifulSoup RATHER THAN Unstructured.io
+    The guide offers either. Our Clause schema requires `char_start`/`char_end`
+    offsets and a `dom_path` -- Unstructured returns text elements without
+    character offsets into a canonical document text, so those fields could not
+    be populated from its output. We need the offsets because they are the
+    citation anchor AND the format CUAD's gold annotations use.
+
+WHAT THE OFFSETS ARE RELATIVE TO
+    A canonical plain-text rendering of the document, produced here and stored
+    alongside the clauses. Not the raw HTML -- byte offsets into markup would
+    shift if the file were reformatted, and could not be compared to CUAD.
+
+Run:
+    python -m src.ingestion.extract_html --limit 10
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import logging
+import logging.config
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import yaml
+from bs4 import BeautifulSoup, Tag
+
+from config.settings import settings
+from src.schemas import (
+    Clause,
+    DocType,
+    Document,
+    ExtractionMethod,
+    Track,
+)
+
+# Bumped whenever parsing logic changes, and stamped onto every node it
+# produces. This is what makes a bad extraction traceable to its cause later.
+EXTRACTOR_VERSION = "extract_html@0.1.0"
+
+MCC_ROOT = settings.raw_dir / "mcc_slice"
+METADATA_CSV = MCC_ROOT / "metadata.csv"
+DOCUMENTS_DIR = MCC_ROOT / "documents"
+
+# Tags that hold a paragraph's worth of text. Only LEAF instances are used --
+# see iter_leaf_blocks for why.
+BLOCK_TAGS = ("p", "div", "td", "li", "h1", "h2", "h3", "h4")
+
+# Heading detection, tuned for PRECISION over coverage.
+#
+# A first attempt treated any short ALL-CAPS block as a heading. Measured on 10
+# real contracts that produced 24 of 30 distinct "headings" from that rule alone,
+# and they were mostly junk: people's names (IRINA NASHTATIK), company names
+# (NICHOLAS FINANCIAL, INC.), exhibit labels (EXHIBIT 10.2) and signature-block
+# fragments (COMPANY :). section_heading backs the exact-reference lookup index
+# in Neo4j, so a sparse-but-correct field beats a fully-populated wrong one --
+# a junk index returns confident nonsense.
+#
+# Deriving deeper semantic structure is the LLM clause classifier's job (guide
+# §6: "the genuinely learned step"), not a regex's.
+
+# "15. Effectiveness .", "SECTION 4. Termination .", "ARTICLE IV. Term ."
+# Captures only the TITLE, not the clause body that follows it -- the earlier
+# version returned the whole 150-char block as its own heading.
+SECTION_TITLE_RE = re.compile(
+    r"^\s*(?:(?:ARTICLE|SECTION)\s+[\dIVXLC]+|\d{1,2})[.:)]?\s+" r"([A-Z][^.]{2,60}?)\s*\.\s",
+)
+
+# Bare "ARTICLE V" / "SECTION 7" on its own line, with no title.
+SECTION_NUMBER_ONLY_RE = re.compile(r"^\s*(ARTICLE|SECTION)\s+([\dIVXLC]+)\s*[.:]?\s*$", re.I)
+
+# The only all-caps blocks that are genuinely structural dividers. An explicit
+# allowlist rather than a shape heuristic, because "all caps" describes names
+# and titles just as well as it describes headings.
+STRUCTURAL_DIVIDERS = frozenset(
+    {"RECITALS", "WITNESSETH", "AGREEMENTS", "AGREEMENT", "DEFINITIONS", "BACKGROUND"}
+)
+DIVIDER_PREFIX_RE = re.compile(r"^(SCHEDULE|EXHIBIT|ANNEX|APPENDIX)\s+[A-Z0-9]{1,4}$")
+
+log = logging.getLogger("src.ingestion.extract_html")
+
+
+# --- helpers ---------------------------------------------------------------
+
+
+def setup_logging() -> None:
+    cfg_path = Path(__file__).resolve().parents[2] / "config" / "logging.yaml"
+    cfg = yaml.safe_load(cfg_path.read_text())
+    logging.config.dictConfig(cfg)
+
+
+def strip_sec_wrapper(raw: str) -> str:
+    """SEC filings wrap the real HTML in <DOCUMENT><TYPE>...<TEXT> headers.
+
+    Verified on 300/300 sampled files, so this is the shape, not a special case.
+    Feeding the wrapper to a parser produces a phantom first block containing
+    "EX-10.1 2 nick-ex10_1.htm" -- filing metadata masquerading as contract text.
+    """
+    idx = raw.lower().find("<html")
+    return raw[idx:] if idx != -1 else raw
+
+
+def normalize(text: str) -> str:
+    """Collapse whitespace. SEC HTML is full of newlines and non-breaking spaces
+    used for visual layout; they carry no meaning and would corrupt offsets."""
+    return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
+
+
+def dom_path(el: Tag) -> str:
+    """A stable address for an element, e.g. body>div:nth-of-type(3)>p:nth-of-type(2).
+
+    Lets a reviewer jump from a citation back to the exact spot in the source
+    file, which a character offset alone does not give you.
+    """
+    parts = []
+    node = el
+    while isinstance(node, Tag) and node.name not in ("html", "[document]"):
+        siblings = node.parent.find_all(node.name, recursive=False) if node.parent else []
+        if len(siblings) > 1:
+            parts.append(f"{node.name}:nth-of-type({siblings.index(node) + 1})")
+        else:
+            parts.append(node.name)
+        node = node.parent
+    return ">".join(reversed(parts))
+
+
+def iter_leaf_blocks(soup: BeautifulSoup):
+    """Yield only block elements that contain no nested block element.
+
+    THE BUG THIS AVOIDS: SEC contracts nest <p> inside <div>. find_all returns
+    both, so the same sentence is emitted twice -- once from the div, once from
+    the p. Observed directly in nick-ex10_1.htm, where "Section 2 (TERM)..."
+    appeared as both a div and its child. Taking leaves only emits each span of
+    text exactly once.
+    """
+    for el in soup.find_all(BLOCK_TAGS):
+        if el.find(BLOCK_TAGS) is None:
+            yield el
+
+
+def is_noise(text: str) -> bool:
+    """Page numbers and separator artifacts, not contract content."""
+    if len(text) < 2:
+        return True
+    # The en dash and em dash are intentional: SEC page separators are written
+    # as "- 4 -" and "\u2014 4 \u2014". noqa because ruff flags them as
+    # confusable with a plain hyphen, which is exactly why all three are listed.
+    if re.fullmatch(r"[\d\s\-\u2013\u2014.,;:|/()]+", text):
+        return True
+    return False
+
+
+def extract_heading(text: str) -> str | None:
+    """Return the section heading this block introduces, or None.
+
+    Returns the heading TEXT rather than a bool, so a clause that both starts a
+    section and contains its body gets a clean "15. Effectiveness" instead of
+    being labelled with its own full paragraph.
+    """
+    stripped = text.strip()
+
+    if m := SECTION_NUMBER_ONLY_RE.match(stripped):
+        return f"{m.group(1).upper()} {m.group(2).upper()}"
+
+    if m := SECTION_TITLE_RE.match(stripped):
+        prefix = stripped[: m.start(1)].strip().rstrip(".:)").strip()
+        return f"{prefix} {m.group(1).strip()}".strip()
+
+    upper = stripped.rstrip(":.").strip().upper()
+    if upper in STRUCTURAL_DIVIDERS or DIVIDER_PREFIX_RE.match(upper):
+        return upper
+
+    return None
+
+
+@dataclass
+class Extraction:
+    document: Document
+    clauses: list[Clause]
+    canonical_text: str
+    source_metadata: dict
+
+
+# --- the extractor ---------------------------------------------------------
+
+
+def extract(path: Path, doc_id: str, source_metadata: dict) -> Extraction:
+    raw_bytes = path.read_bytes()
+    checksum = hashlib.sha256(raw_bytes).hexdigest()
+    soup = BeautifulSoup(strip_sec_wrapper(raw_bytes.decode("utf-8", "replace")), "lxml")
+
+    document = Document(
+        doc_id=doc_id,
+        doc_type=DocType.html,
+        track=Track.contracts,
+        source_filename=path.name,
+        checksum=checksum,
+        extraction_method=ExtractionMethod.html_partitioner,
+        # page_count / ocr_confidence stay None: HTML has neither.
+    )
+
+    clauses: list[Clause] = []
+    pieces: list[str] = []
+    cursor = 0
+    current_heading: str | None = None
+    separator = "\n\n"
+
+    for el in iter_leaf_blocks(soup):
+        text = normalize(el.get_text(" ", strip=True))
+        if not text or is_noise(text):
+            continue
+
+        if heading := extract_heading(text):
+            current_heading = heading
+
+        start = cursor
+        end = start + len(text)
+        pieces.append(text)
+        cursor = end + len(separator)
+
+        clauses.append(
+            Clause(
+                node_id=f"clause_{doc_id}_{len(clauses):04d}",
+                doc_id=doc_id,
+                text=text,
+                char_start=start,
+                char_end=end,
+                dom_path=dom_path(el),
+                section_heading=current_heading,
+                # Deterministic parsing: there is no model uncertainty to report.
+                # A VLM extraction would carry a real score here.
+                confidence_score=1.0,
+                extractor_model_version=EXTRACTOR_VERSION,
+            )
+        )
+
+    canonical_text = separator.join(pieces)
+
+    # The offsets are the citation anchor, so prove they resolve rather than
+    # trusting the arithmetic above.
+    for c in clauses:
+        located = canonical_text[c.char_start : c.char_end]
+        if located != c.text:
+            raise AssertionError(
+                f"offset drift in {doc_id} at {c.node_id}: "
+                f"expected {c.text[:40]!r}, canonical text has {located[:40]!r}"
+            )
+
+    return Extraction(document, clauses, canonical_text, source_metadata)
+
+
+def to_json(ex: Extraction) -> dict:
+    return {
+        "document": ex.document.model_dump(mode="json"),
+        "clauses": [c.model_dump(mode="json") for c in ex.clauses],
+        "canonical_text": ex.canonical_text,
+        # Kept beside the Document rather than inside it: these are MCC catalogue
+        # fields, not properties of the document itself, and Document forbids
+        # extra fields. The amend/restate flags are the raw material for the
+        # reference-resolution gold set (guide §7).
+        "source_metadata": ex.source_metadata,
+    }
+
+
+# --- batch driver ----------------------------------------------------------
+
+
+def load_metadata() -> list[dict]:
+    import csv
+
+    with open(METADATA_CSV, newline="", encoding="utf-8", errors="replace") as f:
+        return list(csv.DictReader(f))
+
+
+def doc_id_for(row: dict) -> str:
+    """Stable id from the filing's own coordinates: CIK + accession + filename.
+
+    Not a random uuid -- re-running extraction must produce the same doc_id, or
+    the MERGE in graph_repo would create a second copy of every document.
+    """
+    stem = Path(row["archive_name"]).stem
+    return f"{row['cik']}_{row['accession']}_{stem}"
+
+
+def run(limit: int, out_dir: Path) -> dict:
+    rows = load_metadata()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    stats = {"extracted": 0, "clauses": 0, "routed_to_vlm": 0, "missing": 0, "failed": 0}
+
+    for row in rows:
+        if stats["extracted"] >= limit:
+            break
+
+        # THE ROUTING DECISION (guide §6). 6 of 28,823 rows are application/pdf.
+        # They are logged and skipped here, not silently dropped -- a dropped
+        # document you never hear about is indistinguishable from one that
+        # parsed correctly.
+        if row["content_type"] == "application/pdf":
+            stats["routed_to_vlm"] += 1
+            log.info(
+                "routing to VLM path, not the HTML parser",
+                extra={
+                    "archive_name": row["archive_name"],
+                    "content_type": row["content_type"],
+                    "target": "src/ingestion/extract_blueprint.py",
+                    "status": "deferred - extract_blueprint.py not implemented yet",
+                },
+            )
+            continue
+
+        path = DOCUMENTS_DIR / row["archive_name"]
+        if not path.exists():
+            stats["missing"] += 1
+            log.warning(
+                "file listed in metadata.csv is absent on disk",
+                extra={"archive_name": row["archive_name"]},
+            )
+            continue
+
+        doc_id = doc_id_for(row)
+        meta = {
+            k: row.get(k)
+            for k in (
+                "cik",
+                "accession",
+                "company_name",
+                "label",
+                "date_filed",
+                "parties",
+                "amend",
+                "restate",
+                "joinder",
+                "termination",
+            )
+        }
+        try:
+            ex = extract(path, doc_id, meta)
+        except Exception as exc:  # one bad file must not stop the batch
+            stats["failed"] += 1
+            log.error("extraction failed", extra={"doc_id": doc_id, "error": repr(exc)})
+            continue
+
+        (out_dir / f"{doc_id}.json").write_text(json.dumps(to_json(ex), indent=2))
+        stats["extracted"] += 1
+        stats["clauses"] += len(ex.clauses)
+        log.info(
+            "extracted",
+            extra={
+                "doc_id": doc_id,
+                "clauses": len(ex.clauses),
+                "chars": len(ex.canonical_text),
+                "label": row["label"],
+            },
+        )
+
+    return stats
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__)
+    # Default is deliberately small. 28,817 documents is a later decision, made
+    # once the output has been eyeballed on a handful (guide: prove the pipeline
+    # before scaling).
+    ap.add_argument("--limit", type=int, default=10, help="documents to extract")
+    ap.add_argument("--out", type=Path, default=settings.processed_dir / "contracts")
+    args = ap.parse_args()
+
+    setup_logging()
+    stats = run(args.limit, args.out)
+    print(json.dumps(stats, indent=2))
+
+
+if __name__ == "__main__":
+    main()

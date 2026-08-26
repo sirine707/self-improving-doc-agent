@@ -1,0 +1,143 @@
+"""Tests for Track A extraction.
+
+Each test pins a behaviour that was found by looking at real SEC files, so a
+future refactor cannot silently reintroduce a bug we already paid for.
+"""
+
+from __future__ import annotations
+
+import pytest
+from bs4 import BeautifulSoup
+
+from src.ingestion.extract_html import (
+    DOCUMENTS_DIR,
+    doc_id_for,
+    extract,
+    extract_heading,
+    is_noise,
+    iter_leaf_blocks,
+    normalize,
+    strip_sec_wrapper,
+)
+
+# Mirrors the real shape: SEC wrapper, a div containing a nested p (the
+# duplication trap), a page-number artifact, and a numbered section heading.
+SAMPLE = """<DOCUMENT>
+<TYPE>EX-10.1
+<SEQUENCE>2
+<FILENAME>test-ex10_1.htm
+<TEXT>
+<html><head><title>EX-10.1</title></head><body>
+  <p>EMPLOYMENT AGREEMENT</p>
+  <div><p>This Agreement is made as of January 1, 2026 between the parties.</p></div>
+  <p>4. Governing Law . This Agreement shall be governed by Delaware law.</p>
+  <div>1</div>
+  <p>&nbsp;</p>
+</body></html>
+"""
+
+
+def test_strip_sec_wrapper_removes_filing_headers():
+    """Left in, the wrapper becomes a phantom clause of filing metadata."""
+    out = strip_sec_wrapper(SAMPLE)
+    assert out.lstrip().lower().startswith("<html")
+    assert "<SEQUENCE>" not in out
+    assert "EX-10.1" in SAMPLE  # was present before stripping
+
+
+def test_leaf_blocks_do_not_duplicate_nested_text():
+    """THE regression test. SEC contracts nest <p> inside <div>; find_all returns
+    both, so the same sentence would be emitted twice."""
+    soup = BeautifulSoup(strip_sec_wrapper(SAMPLE), "lxml")
+    texts = [normalize(el.get_text(" ", strip=True)) for el in iter_leaf_blocks(soup)]
+    texts = [t for t in texts if t]
+    assert len(texts) == len(set(texts)), f"duplicate blocks: {texts}"
+    assert sum("January 1, 2026" in t for t in texts) == 1
+
+
+# "\u2013 4 \u2013" is an en-dash page separator, escaped so ruff does not flag
+# it as a confusable hyphen -- handling all three dash forms is the point.
+@pytest.mark.parametrize("text", ["1", "3.", "- 4 -", "\u2013 4 \u2013", "", " "])
+def test_is_noise_rejects_page_artifacts(text):
+    assert is_noise(text) is True
+
+
+def test_is_noise_keeps_real_text():
+    assert is_noise("Employee shall not compete.") is False
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("15. Effectiveness . This Agreement shall be effective from", "15 Effectiveness"),
+        ("SECTION 4. Termination . The Company may terminate", "SECTION 4 Termination"),
+        ("ARTICLE IV", "ARTICLE IV"),
+        ("RECITALS", "RECITALS"),
+        ("SCHEDULE A", "SCHEDULE A"),
+    ],
+)
+def test_extract_heading_finds_real_headings(text, expected):
+    assert extract_heading(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "IRINA NASHTATIK",  # a person
+        "NICHOLAS FINANCIAL, INC.",  # a company
+        "EXHIBIT 10.2",  # a filing label
+        "COMPANY :",  # signature block
+        "SECOND AMENDED AND RESTATED EMPLOYMENT AGREEMENT",  # document title
+        "TO",  # cover-page fragment
+    ],
+)
+def test_extract_heading_rejects_lookalikes(text):
+    """All six were wrongly captured by an all-caps heuristic on real files.
+    section_heading backs the exact-reference index, so precision matters more
+    than coverage here."""
+    assert extract_heading(text) is None
+
+
+def test_extract_produces_valid_records_with_resolvable_offsets(tmp_path):
+    f = tmp_path / "test-ex10_1.htm"
+    f.write_text(SAMPLE)
+    ex = extract(f, "doc_test_1", {"label": "employment"})
+
+    assert ex.document.doc_id == "doc_test_1"
+    assert ex.document.page_count is None  # HTML has no pages
+    assert ex.document.ocr_confidence is None  # no OCR ran
+    assert len(ex.document.checksum) == 64
+    assert ex.clauses, "no clauses extracted"
+
+    # The offsets ARE the citation anchor; prove each one resolves.
+    for c in ex.clauses:
+        assert ex.canonical_text[c.char_start : c.char_end] == c.text
+        assert c.node_id.startswith("clause_")
+        assert c.confidence_score == 1.0  # deterministic parse, no model guess
+
+    # The page-number div and the &nbsp; paragraph must not become clauses.
+    assert all(not is_noise(c.text) for c in ex.clauses)
+
+
+def test_doc_id_is_deterministic():
+    """A random id would make MERGE create a duplicate document on every re-run."""
+    row = {
+        "cik": "1000045",
+        "accession": "000095017024072439",
+        "archive_name": "1000045/000095017024072439/nick-ex10_1.htm",
+    }
+    assert doc_id_for(row) == doc_id_for(row)
+    assert doc_id_for(row) == "1000045_000095017024072439_nick-ex10_1"
+
+
+REAL = DOCUMENTS_DIR / "1000045/000095017024072439/nick-ex10_1.htm"
+
+
+@pytest.mark.skipif(not REAL.exists(), reason="MCC corpus not present")
+def test_extract_a_real_contract():
+    ex = extract(REAL, "real_1", {})
+    assert len(ex.clauses) > 10
+    assert all(ex.canonical_text[c.char_start : c.char_end] == c.text for c in ex.clauses)
+    # No clause text repeats within one document -- the nesting bug, on real input.
+    long_texts = [c.text for c in ex.clauses if len(c.text) > 80]
+    assert len(long_texts) == len(set(long_texts))
