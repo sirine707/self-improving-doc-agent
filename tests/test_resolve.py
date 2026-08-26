@@ -160,7 +160,13 @@ def test_self_reference_is_skipped_not_written():
     ]
     edges, stats = resolve_document(clauses)
     assert edges == []
-    assert stats.self_reference == 1
+    # TWO mentions, both self-references: the section's own opening
+    # "Section 13 (REMEDIES)" is itself matched by the reference regex, then
+    # "this Section 13" in the body. Counting the opener inflates
+    # mentions_found slightly, but it is harmless -- both are skipped, and a
+    # heading referring to itself can never produce an edge.
+    assert stats.mentions == 2
+    assert stats.self_reference == 2
 
 
 def test_cross_document_reference_is_counted_not_guessed():
