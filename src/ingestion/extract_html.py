@@ -46,7 +46,7 @@ from src.schemas import (
 
 # Bumped whenever parsing logic changes, and stamped onto every node it
 # produces. This is what makes a bad extraction traceable to its cause later.
-EXTRACTOR_VERSION = "extract_html@0.3.0"  # 0.3.0: rejoin <br> line wraps
+EXTRACTOR_VERSION = "extract_html@0.4.0"  # 0.4.0: merge list markers/labels
 
 MCC_ROOT = settings.raw_dir / "mcc_slice"
 METADATA_CSV = MCC_ROOT / "metadata.csv"
@@ -155,7 +155,7 @@ def is_noise(text: str) -> bool:
     # The en dash and em dash are intentional: SEC page separators are written
     # as "- 4 -" and "\u2014 4 \u2014". noqa because ruff flags them as
     # confusable with a plain hyphen, which is exactly why all three are listed.
-    if re.fullmatch(r"[\d\s\-\u2013\u2014.,;:|/()]+", text):
+    if re.fullmatch(r"[\d\s\-\u2013\u2014.,;:|/()_*]+", text):
         return True
     return False
 
@@ -251,6 +251,65 @@ def split_block_text(el: Tag) -> list[str]:
     return merged
 
 
+# A "label" is a fragment that introduces the text after it rather than saying
+# anything itself: a list marker, or a signature-block field name. Measured on
+# 1000 documents, these were ~10% of all clauses -- 431 'By:', 290 '(a)',
+# 258 'Title:' -- each stored as its own clause.
+LABEL_RE = re.compile(r"^\(?[a-zA-Z0-9]{1,4}\)?[.:]?$")
+FIELD_LABELS = frozenset(
+    {"by:", "name:", "title:", "date:", "dated:", "from:", "to:", "re:", "attest:"}
+)
+MAX_LABEL_LEN = 14
+
+
+def is_label(text: str) -> bool:
+    """True for '(a)', '(iv)', '3.', 'By:', 'Title:' -- fragments that label the
+    following text instead of carrying content of their own."""
+    if len(text) > MAX_LABEL_LEN:
+        return False
+    return bool(LABEL_RE.match(text)) or text.lower() in FIELD_LABELS
+
+
+def merge_labels(pieces: list[tuple[Tag, str]]) -> list[tuple[Tag, str]]:
+    """Attach each label to the piece that follows it.
+
+    WHY THIS IS A SEPARATE PASS: markers and their content sit in DIFFERENT html
+    elements -- typically adjacent table cells, td:nth-of-type(2) holding '(a)'
+    and td:nth-of-type(3) holding the provision. Splitting a single block cannot
+    join them, so the merge has to run over the flattened sequence.
+
+    WHAT IT FIXES: '(a)' stored alone is a 3-character clause. An agent citing it
+    points at nothing, and the clause classifier is asked which of 41 categories
+    '(a)' belongs to. Merged, the clause reads
+    '(a) Accounting for Profits . Employee covenants...' -- a citable provision
+    that keeps its identifier.
+
+    Consecutive labels collapse together ('By:' then 'Name:' then a value), and a
+    trailing label with nothing after it is dropped rather than kept as a stub.
+    """
+    merged: list[tuple[Tag, str]] = []
+    pending: list[str] = []
+    pending_el: Tag | None = None
+
+    for el, text in pieces:
+        if is_label(text):
+            if pending_el is None:
+                pending_el = el
+            pending.append(text)
+            continue
+        if pending:
+            # dom_path comes from the label's element: it is where the clause
+            # starts, and offsets are measured from there.
+            merged.append((pending_el, " ".join([*pending, text])))
+            pending, pending_el = [], None
+        else:
+            merged.append((el, text))
+
+    # Labels with no following content (a dangling 'By:' at a document's end)
+    # are dropped: a clause consisting only of a label carries no provision.
+    return merged
+
+
 @dataclass
 class Extraction:
     document: Document
@@ -278,42 +337,51 @@ def extract(path: Path, doc_id: str, source_metadata: dict) -> Extraction:
         # page_count / ocr_confidence stay None: HTML has neither.
     )
 
+    # PASS 1 -- collect every text piece with the element it came from.
+    # Offsets are assigned only after merging, because merging changes them.
+    raw_pieces: list[tuple[Tag, str]] = [
+        (el, text)
+        for el in iter_leaf_blocks(soup)
+        for text in split_block_text(el)
+        if not is_noise(text)
+    ]
+
+    # PASS 2 -- attach list markers and field labels to the text they introduce.
+    raw_pieces = merge_labels(raw_pieces)
+
+    # PASS 3 -- assign offsets and build the validated clauses.
     clauses: list[Clause] = []
     pieces: list[str] = []
     cursor = 0
     current_heading: str | None = None
     separator = "\n\n"
 
-    for el in iter_leaf_blocks(soup):
-        for text in split_block_text(el):
-            if is_noise(text):
-                continue
+    for el, text in raw_pieces:
+        if heading := extract_heading(text):
+            current_heading = heading
 
-            if heading := extract_heading(text):
-                current_heading = heading
+        start = cursor
+        end = start + len(text)
+        pieces.append(text)
+        cursor = end + len(separator)
 
-            start = cursor
-            end = start + len(text)
-            pieces.append(text)
-            cursor = end + len(separator)
-
-            clauses.append(
-                Clause(
-                    node_id=f"clause_{doc_id}_{len(clauses):04d}",
-                    doc_id=doc_id,
-                    text=text,
-                    char_start=start,
-                    char_end=end,
-                    # Several clauses can share a dom_path when one block was
-                    # split at <br>; the char offsets keep them distinct.
-                    dom_path=dom_path(el),
-                    section_heading=current_heading,
-                    # Deterministic parsing: no model uncertainty to report.
-                    # A VLM extraction would carry a real score here.
-                    confidence_score=1.0,
-                    extractor_model_version=EXTRACTOR_VERSION,
-                )
+        clauses.append(
+            Clause(
+                node_id=f"clause_{doc_id}_{len(clauses):04d}",
+                doc_id=doc_id,
+                text=text,
+                char_start=start,
+                char_end=end,
+                # Several clauses can share a dom_path when one block was split
+                # at <br>; the char offsets keep them distinct.
+                dom_path=dom_path(el),
+                section_heading=current_heading,
+                # Deterministic parsing: no model uncertainty to report.
+                # A VLM extraction would carry a real score here.
+                confidence_score=1.0,
+                extractor_model_version=EXTRACTOR_VERSION,
             )
+        )
 
     canonical_text = separator.join(pieces)
 

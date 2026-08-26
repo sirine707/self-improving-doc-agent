@@ -15,8 +15,10 @@ from src.ingestion.extract_html import (
     extract,
     extract_heading,
     flatten_line_breaks,
+    is_label,
     is_noise,
     iter_leaf_blocks,
+    merge_labels,
     normalize,
     split_block_text,
     strip_sec_wrapper,
@@ -241,3 +243,76 @@ def test_underlong_documents_stay_split(tmp_path):
     f.write_text(f"<html><body><p>{body}</p></body></html>")
     ex = extract(f, "doc_many_br", {})
     assert len(ex.clauses) == 20
+
+
+# --- label merging --------------------------------------------------------
+
+
+@pytest.mark.parametrize("text", ["(a)", "(iv)", "3.", "B", "By:", "Title:", "Name:", "Date:"])
+def test_is_label_recognises_markers_and_field_names(text):
+    assert is_label(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Employee shall not compete.", "RECITALS", "Governing Law", "[***]"],
+)
+def test_is_label_leaves_real_content_alone(text):
+    """RECITALS is a heading and [***] is a redaction marker -- both carry
+    meaning and must not be swallowed into the next clause."""
+    assert is_label(text) is False
+
+
+class _FakeTag:
+    """merge_labels only carries the element through; it never inspects it."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+def test_marker_is_attached_to_the_text_it_labels():
+    """'(a)' alone is a 3-character clause: an agent citing it points at nothing,
+    and the classifier is asked which of 41 categories '(a)' is."""
+    a, b = _FakeTag("td2"), _FakeTag("td3")
+    out = merge_labels([(a, "(a)"), (b, "Accounting for Profits . Employee covenants.")])
+    assert len(out) == 1
+    assert out[0][1] == "(a) Accounting for Profits . Employee covenants."
+    # dom_path comes from the label's element -- offsets start there.
+    assert out[0][0] is a
+
+
+def test_consecutive_labels_collapse_together():
+    tags = [_FakeTag(f"t{i}") for i in range(3)]
+    out = merge_labels([(tags[0], "By:"), (tags[1], "Name:"), (tags[2], "Michael McCleary")])
+    assert len(out) == 1
+    assert out[0][1] == "By: Name: Michael McCleary"
+
+
+def test_trailing_label_with_no_content_is_dropped():
+    """A dangling 'By:' at a document's end carries no provision."""
+    out = merge_labels([(_FakeTag("p"), "Real clause text here."), (_FakeTag("p"), "By:")])
+    assert len(out) == 1
+    assert out[0][1] == "Real clause text here."
+
+
+def test_signature_blanks_are_noise():
+    assert is_noise("______________________") is True
+    assert is_noise("____ ____") is True
+
+
+def test_marker_in_a_separate_table_cell_is_merged_end_to_end(tmp_path):
+    """The real shape: marker in td:nth-of-type(2), provision in
+    td:nth-of-type(3). No within-block split can join those."""
+    f = tmp_path / "cells.htm"
+    f.write_text(
+        "<html><body><table><tr>"
+        "<td>(a)</td>"
+        "<td><p>Accounting for Profits . Employee covenants and agrees.</p></td>"
+        "</tr></table></body></html>"
+    )
+    ex = extract(f, "doc_cells", {})
+    assert len(ex.clauses) == 1
+    assert ex.clauses[0].text.startswith("(a) Accounting for Profits")
+    assert (
+        ex.canonical_text[ex.clauses[0].char_start : ex.clauses[0].char_end] == ex.clauses[0].text
+    )
