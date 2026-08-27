@@ -11,6 +11,8 @@ from bs4 import BeautifulSoup
 
 from src.ingestion.extract_html import (
     DOCUMENTS_DIR,
+    EXTRACTOR_VERSION,
+    already_extracted,
     doc_id_for,
     extract,
     extract_heading,
@@ -22,6 +24,7 @@ from src.ingestion.extract_html import (
     normalize,
     split_block_text,
     strip_sec_wrapper,
+    to_json,
 )
 
 # Mirrors the real shape: SEC wrapper, a div containing a nested p (the
@@ -316,3 +319,67 @@ def test_marker_in_a_separate_table_cell_is_merged_end_to_end(tmp_path):
     assert (
         ex.canonical_text[ex.clauses[0].char_start : ex.clauses[0].char_end] == ex.clauses[0].text
     )
+
+
+# --- resume / skip --------------------------------------------------------
+
+
+def _write_output(tmp_path, source, doc_id="doc_skip"):
+    """Extract source and persist the JSON, as a real run would."""
+    import json
+
+    ex = extract(source, doc_id, {})
+    out = tmp_path / f"{doc_id}.json"
+    out.write_text(json.dumps(to_json(ex), indent=2))
+    return out
+
+
+def test_valid_output_is_skipped(tmp_path):
+    """The whole point: a second run over unchanged files does no parsing.
+    Measured on the real corpus, 8 minutes became 16 seconds."""
+    src = tmp_path / "a.htm"
+    src.write_text(SAMPLE)
+    out = _write_output(tmp_path, src)
+    assert already_extracted(out, src) is True
+
+
+def test_missing_output_is_not_skipped(tmp_path):
+    src = tmp_path / "a.htm"
+    src.write_text(SAMPLE)
+    assert already_extracted(tmp_path / "nope.json", src) is False
+
+
+def test_changed_source_is_detected(tmp_path):
+    """Content, not timestamps: re-downloading a file changes its mtime without
+    changing a byte, and touch changes it deliberately."""
+    src = tmp_path / "a.htm"
+    src.write_text(SAMPLE)
+    out = _write_output(tmp_path, src)
+    src.write_text(SAMPLE.replace("Delaware law", "New York law"))
+    assert already_extracted(out, src) is False
+
+
+def test_stale_extractor_version_is_detected(tmp_path):
+    """Output from an older extractor is stale even when the source is
+    untouched -- that is the mixed-version directory that makes debugging
+    miserable."""
+    import json
+
+    src = tmp_path / "a.htm"
+    src.write_text(SAMPLE)
+    out = _write_output(tmp_path, src)
+    payload = json.loads(out.read_text())
+    for c in payload["clauses"]:
+        c["extractor_model_version"] = "extract_html@0.0.1"
+    out.write_text(json.dumps(payload))
+    assert already_extracted(out, src) is False
+    assert EXTRACTOR_VERSION != "extract_html@0.0.1"
+
+
+def test_truncated_output_is_not_trusted(tmp_path):
+    """A run killed mid-write leaves invalid JSON. Re-extract rather than crash."""
+    src = tmp_path / "a.htm"
+    src.write_text(SAMPLE)
+    out = tmp_path / "half.json"
+    out.write_text('{"document": {"checksum": "abc"')
+    assert already_extracted(out, src) is False

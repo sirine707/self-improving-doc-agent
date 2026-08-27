@@ -414,6 +414,35 @@ def to_json(ex: Extraction) -> dict:
 # --- batch driver ----------------------------------------------------------
 
 
+def already_extracted(out_path: Path, source: Path) -> bool:
+    """True when out_path holds valid output for source, byte-for-byte.
+
+    Document.checksum has existed since the schemas were written, for exactly
+    this purpose, but nothing read it back -- so every run re-parsed everything.
+    Harmless at 8 free minutes; not harmless for the LLM clause classifier over
+    3.48M clauses, where a crash at 90% would mean paying for the whole run again.
+
+    Compares CONTENT, not timestamps: re-downloading a file changes its
+    modification time without changing a byte, and `touch` changes it
+    deliberately. Only a checksum answers "are these the same bytes?".
+
+    The extractor version is checked too. Output written by 0.3.0 is stale even
+    though the source is unchanged -- that is precisely the mixed-version
+    directory that makes debugging miserable.
+    """
+    if not out_path.exists():
+        return False
+    try:
+        payload = json.loads(out_path.read_text())
+        recorded = payload["document"]["checksum"]
+        version = payload["clauses"][0]["extractor_model_version"] if payload["clauses"] else None
+    except (json.JSONDecodeError, KeyError, IndexError):
+        return False  # truncated or older shape -> re-extract
+    if version != EXTRACTOR_VERSION:
+        return False
+    return recorded == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
 def load_metadata() -> list[dict]:
     import csv
 
@@ -431,11 +460,18 @@ def doc_id_for(row: dict) -> str:
     return f"{row['cik']}_{row['accession']}_{stem}"
 
 
-def run(limit: int, out_dir: Path) -> dict:
+def run(limit: int, out_dir: Path, force: bool = False) -> dict:
     rows = load_metadata()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    stats = {"extracted": 0, "clauses": 0, "routed_to_vlm": 0, "missing": 0, "failed": 0}
+    stats = {
+        "extracted": 0,
+        "skipped": 0,
+        "clauses": 0,
+        "routed_to_vlm": 0,
+        "missing": 0,
+        "failed": 0,
+    }
 
     for row in rows:
         if stats["extracted"] >= limit:
@@ -468,6 +504,11 @@ def run(limit: int, out_dir: Path) -> dict:
             continue
 
         doc_id = doc_id_for(row)
+        out_path = out_dir / f"{doc_id}.json"
+        if not force and already_extracted(out_path, path):
+            stats["skipped"] += 1
+            continue
+
         meta = {
             k: row.get(k)
             for k in (
@@ -490,7 +531,7 @@ def run(limit: int, out_dir: Path) -> dict:
             log.error("extraction failed", extra={"doc_id": doc_id, "error": repr(exc)})
             continue
 
-        (out_dir / f"{doc_id}.json").write_text(json.dumps(to_json(ex), indent=2))
+        out_path.write_text(json.dumps(to_json(ex), indent=2))
         stats["extracted"] += 1
         stats["clauses"] += len(ex.clauses)
         log.info(
@@ -513,10 +554,15 @@ def main() -> None:
     # before scaling).
     ap.add_argument("--limit", type=int, default=10, help="documents to extract")
     ap.add_argument("--out", type=Path, default=settings.processed_dir / "contracts")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="re-extract even when the output is already valid for these bytes",
+    )
     args = ap.parse_args()
 
     setup_logging()
-    stats = run(args.limit, args.out)
+    stats = run(args.limit, args.out, args.force)
     print(json.dumps(stats, indent=2))
 
 
