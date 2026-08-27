@@ -32,10 +32,11 @@ from pathlib import Path
 
 import yaml
 
+from config.settings import settings
 from src.ingestion.graph_repo import GraphRepo
 from src.schemas import Clause, ReferenceEdge, ReferenceType, ResolutionMethod
 
-RESOLVER_VERSION = "resolve_exact@0.3.0"  # 0.3.0: precise index, per-mention type
+RESOLVER_VERSION = "resolve_exact@0.4.0"  # 0.4.0: read from disk, batch writes
 
 log = logging.getLogger("src.ingestion.resolve")
 
@@ -264,27 +265,43 @@ def setup_logging() -> None:
     logging.config.dictConfig(yaml.safe_load(cfg_path.read_text()))
 
 
-def run(limit: int | None, dry_run: bool) -> dict:
+def run(limit: int | None, dry_run: bool, src: Path, batch: int = 20_000) -> dict:
+    """Resolve every document, reading clauses from the extracted JSON on disk.
+
+    WHY NOT FROM THE GRAPH: the first version called
+    repo.clauses_for_document(doc_id) once per document -- 28,817 network round
+    trips, each returning ~121 clauses to re-validate. Measured at 6 minutes for
+    1,000 documents and 4% CPU, i.e. almost entirely idle waiting on Neo4j, which
+    projects to about 3 hours for the full corpus.
+
+    The same clauses are already on local disk, written by extract_html. Reading
+    200 files took 0.07s, projecting to well under a minute for all 28,817. The
+    graph is still where edges are WRITTEN; it was only the reads that were
+    pointless.
+
+    Edges are accumulated across documents and flushed in batches, rather than
+    once per document, for the same reason.
+    """
     totals = DocStats()
     written = 0
+    pending: list[ReferenceEdge] = []
+
+    files = sorted(src.glob("*.json"))
+    if limit:
+        files = files[:limit]
+    if not files:
+        raise SystemExit(f"no JSON in {src} — run extract_html.py first")
 
     with GraphRepo() as repo:
         if not dry_run:
-            # Resolution is idempotent by MERGE, but the resolver's OUTPUT changes
-            # between versions -- edges from a previous, worse resolver would
-            # otherwise linger forever. Clear before rewriting.
+            # The resolver's OUTPUT changes between versions, so edges from an
+            # earlier, worse resolver would otherwise linger forever.
             repo.delete_reference_edges()
             log.warning("cleared existing REFERENCES edges before re-resolving")
-        doc_ids = [
-            r["id"]
-            for r in repo._run(
-                "MATCH (d:Document) RETURN d.doc_id AS id ORDER BY id"
-                + (f" LIMIT {limit}" if limit else "")
-            )
-        ]
 
-        for doc_id in doc_ids:
-            clauses = repo.clauses_for_document(doc_id)
+        for i, path in enumerate(files):
+            payload = json.loads(path.read_text())
+            clauses = [Clause(**c) for c in payload["clauses"]]
             edges, stats = resolve_document(clauses)
 
             totals.mentions += stats.mentions
@@ -294,21 +311,17 @@ def run(limit: int | None, dry_run: bool) -> dict:
             totals.target_missing += stats.target_missing
 
             if not dry_run:
-                written += repo.save_reference_edges(edges)
+                pending.extend(edges)
+                if len(pending) >= batch:
+                    written += repo.save_reference_edges(pending)
+                    log.info("flushed edges", extra={"edges": written, "documents": i + 1})
+                    pending = []
 
-            if edges:
-                log.info(
-                    "resolved",
-                    extra={
-                        "doc_id": doc_id,
-                        "edges": len(edges),
-                        "mentions": stats.mentions,
-                        "cross_document": stats.cross_document,
-                    },
-                )
+        if pending and not dry_run:
+            written += repo.save_reference_edges(pending)
 
-        result = {
-            "documents": len(doc_ids),
+        return {
+            "documents": len(files),
             "mentions_found": totals.mentions,
             "resolved_exact": totals.resolved,
             "edges_written": written,
@@ -319,17 +332,17 @@ def run(limit: int | None, dry_run: bool) -> dict:
             },
             "graph": repo.counts(),
         }
-    return result
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--limit", type=int, default=None, help="documents to process")
     ap.add_argument("--dry-run", action="store_true", help="count without writing edges")
+    ap.add_argument("--src", type=Path, default=settings.processed_dir / "contracts")
     args = ap.parse_args()
 
     setup_logging()
-    print(json.dumps(run(args.limit, args.dry_run), indent=2))
+    print(json.dumps(run(args.limit, args.dry_run, args.src), indent=2))
 
 
 if __name__ == "__main__":
