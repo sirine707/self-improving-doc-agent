@@ -133,7 +133,7 @@ class GraphRepo:
         self._run(
             """
             MERGE (c:Clause {node_id: $node_id})
-            SET c += $props
+            SET c:Node, c += $props
             WITH c
             MATCH (d:Document {doc_id: $doc_id})
             MERGE (d)-[:HAS_CLAUSE]->(c)
@@ -156,7 +156,7 @@ class GraphRepo:
             """
             UNWIND $rows AS row
             MERGE (c:Clause {node_id: row.node_id})
-            SET c += row.props
+            SET c:Node, c += row.props
             WITH c, row
             MATCH (d:Document {doc_id: row.doc_id})
             MERGE (d)-[:HAS_CLAUSE]->(c)
@@ -171,11 +171,18 @@ class GraphRepo:
 
         Endpoints are matched, not merged: a reference to a node that does not
         exist is a resolution bug worth surfacing, not a node to invent.
+
+        The :Node label on both endpoints is load-bearing. Matching label-lessly
+        (so a Clause could point at a Sheet) meant Neo4j had no index to use and
+        planned an AllNodesScan -- estimated 616 BILLION rows against 3.48M
+        nodes, twice per edge. Fine at 103k nodes, fatal at 3.5M. :Node is a
+        shared label both types carry, so the cross-type match keeps working AND
+        becomes an index seek.
         """
         self._run(
             """
-            MATCH (source {node_id: $source_node_id})
-            MATCH (target {node_id: $target_node_id})
+            MATCH (source:Node {node_id: $source_node_id})
+            MATCH (target:Node {node_id: $target_node_id})
             MERGE (source)-[r:REFERENCES {reference_type: $reference_type}]->(target)
             SET r += $props
             """,
@@ -226,8 +233,8 @@ class GraphRepo:
         self._run(
             """
             UNWIND $rows AS row
-            MATCH (source {node_id: row.source_node_id})
-            MATCH (target {node_id: row.target_node_id})
+            MATCH (source:Node {node_id: row.source_node_id})
+            MATCH (target:Node {node_id: row.target_node_id})
             MERGE (source)-[r:REFERENCES {reference_type: row.reference_type}]->(target)
             SET r += row.props
             """,

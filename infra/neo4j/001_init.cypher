@@ -97,3 +97,22 @@ FOR (s:Sheet) ON (s.planset_id);
 // human can check it." Without it, that means reading every link in the graph.
 CREATE INDEX reference_confidence_idx IF NOT EXISTS
 FOR ()-[r:REFERENCES]-() ON (r.resolution_confidence);
+
+
+// ---------------------------------------------------------------------------
+// Shared :Node label — added after measuring, not by design
+// ---------------------------------------------------------------------------
+// Reference edges resolve endpoints by node_id ACROSS types (a Clause may point
+// at a Sheet), so graph_repo matched them without a label:
+//
+//   MATCH (source {node_id: $id})
+//
+// Neo4j cannot use a per-label index for a label-less pattern, so that became an
+// AllNodesScan -- estimated 616 BILLION rows against 3.48M nodes, two scans per
+// edge written. Invisible at 103k nodes; fatal at 3.5M.
+//
+// A shared label both types carry gives the cross-type match an index to use.
+// The per-label uniqueness constraints above still stand; this is purely an
+// access path.
+CREATE CONSTRAINT node_shared_id_unique IF NOT EXISTS
+FOR (n:Node) REQUIRE n.node_id IS UNIQUE;
