@@ -32,6 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from config.settings import settings
+from evals.bm25 import BM25
 from evals.chunking import chunk_document, find_gold_chunks
 from evals.cuad import Question, load_questions
 from src.ingestion.vector_repo import EmbeddingClient
@@ -59,6 +60,29 @@ def question_text(q: Question, form: str) -> str:
     return f"{q.category}. {details}"
 
 
+# Reciprocal Rank Fusion. score(doc) = sum over rankers of 1 / (RRF_K + rank).
+#
+# Chosen over normalising and adding the raw scores because cosine lives in
+# [-1, 1] while BM25 is unbounded and its scale shifts with the corpus -- any
+# weighted sum of the two needs calibration that would itself have to be tuned,
+# and tuning it on the test split is leakage. RRF uses only RANKS, so it needs no
+# calibration at all.
+#
+# RRF_K=60 is the value from the original Cormack et al. paper, left untuned for
+# the same reason. It damps the influence of top ranks: 1/61 vs 1/62 for ranks 1
+# and 2 means a ranker must be consistently right, not occasionally emphatic.
+RRF_K = 60
+
+
+def rrf_fuse(*rankings: list[int]) -> list[int]:
+    """Fuse several ranked lists of chunk indices into one."""
+    scores: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, idx in enumerate(ranking, start=1):
+            scores[idx] = scores.get(idx, 0.0) + 1.0 / (RRF_K + rank)
+    return sorted(scores, key=lambda i: -scores[i])
+
+
 def _cache_path(key: str) -> Path:
     return CACHE_DIR / f"{hashlib.sha256(key.encode()).hexdigest()[:24]}.npy"
 
@@ -80,6 +104,11 @@ def embed_cached(texts: list[str], embedder: EmbeddingClient, label: str) -> np.
 
 
 def measure(contracts: int, form: str, ks: tuple[int, ...] = (1, 3, 5, 10)) -> dict:
+    """Retrieval recall for three arms: dense, BM25, and their RRF fusion.
+
+    All three are measured on the same questions in the same run, so the
+    comparison is not confounded by a differing sample.
+    """
     questions = load_questions(limit_contracts=contracts)
     embedder = EmbeddingClient()
 
@@ -91,47 +120,55 @@ def measure(contracts: int, form: str, ks: tuple[int, ...] = (1, 3, 5, 10)) -> d
     q_vecs = embed_cached([categories[c] for c in cat_names], embedder, f"questions-{form}")
     q_index = {c: i for i, c in enumerate(cat_names)}
 
-    # Chunk every contract once.
     contexts: dict[str, str] = {}
     for q in questions:
         contexts.setdefault(q.contract_id, q.context)
 
-    hits = {k: 0 for k in ks}
+    arms = ("dense", "bm25", "hybrid")
+    hits = {arm: dict.fromkeys(ks, 0) for arm in arms}
     scored = unreachable = 0
 
     for contract_id, text in contexts.items():
         chunks = chunk_document(text)
         c_vecs = embed_cached([c.text for c in chunks], embedder, f"chunks-{contract_id}")
+        bm = BM25([c.text for c in chunks])
+
         # Both sides are L2-normalised by bge, so a dot product IS cosine.
         #
         # errstate suppresses SPURIOUS warnings, verified as such: numpy 2.2 on
         # Apple's Accelerate BLAS raises "divide by zero", "overflow" and
-        # "invalid value" on float32 matmul even when the result is exact. Checked
-        # against the float64 computation -- max absolute difference 7.4e-07, all
-        # values inside [-1, 1]. Suppressed rather than left in place so it cannot
-        # mask a real numerical problem later.
+        # "invalid value" on float32 matmul even when the result is exact.
+        # Checked against float64 -- max absolute difference 7.4e-07, all values
+        # inside [-1, 1]. Suppressed narrowly so it cannot mask a real problem.
         with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
             sims = c_vecs @ q_vecs.T  # (n_chunks, n_questions)
 
         for q in (x for x in questions if x.contract_id == contract_id and x.has_answer):
             gold_idx = {i for g in q.gold for i in find_gold_chunks(chunks, g.start, g.end)}
             if not gold_idx:
-                # The span fits no window; retrieval cannot be blamed for it.
                 unreachable += 1
                 continue
             scored += 1
-            order = np.argsort(-sims[:, q_index[q.category]])
-            for k in ks:
-                if gold_idx & set(order[:k].tolist()):
-                    hits[k] += 1
+
+            dense_rank = np.argsort(-sims[:, q_index[q.category]]).tolist()
+            bm_scores = bm.scores(categories[q.category])
+            bm_rank = sorted(range(len(chunks)), key=lambda i: -bm_scores[i])
+            fused = rrf_fuse(dense_rank, bm_rank)
+
+            for arm, ranking in (("dense", dense_rank), ("bm25", bm_rank), ("hybrid", fused)):
+                for k in ks:
+                    if gold_idx & set(ranking[:k]):
+                        hits[arm][k] += 1
 
     return {
         "question_form": form,
         "contracts": len(contexts),
-        "chunks": sum(len(chunk_document(t)) for t in contexts.values()),
         "questions_scored": scored,
         "skipped_span_fits_no_window": unreachable,
-        "recall": {f"@{k}": round(hits[k] / scored, 4) if scored else 0.0 for k in ks},
+        "recall": {
+            arm: {f"@{k}": round(hits[arm][k] / scored, 4) if scored else 0.0 for k in ks}
+            for arm in arms
+        },
     }
 
 
