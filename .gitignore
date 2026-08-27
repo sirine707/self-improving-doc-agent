@@ -46,3 +46,9 @@ logs/
 .DS_Store
 .idea/
 *.swp
+
+# --- Project spec, kept local ---
+# Excluded at the user's request. Note this file was previously tracked and
+# pushed, so it was also removed from the index (git rm --cached) -- a
+# .gitignore rule alone does not untrack a file already in the index.
+setup-guide.md
