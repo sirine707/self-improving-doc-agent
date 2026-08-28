@@ -37,15 +37,38 @@ DETAILS_RE = re.compile(r"Details:\s*(.*)$", re.S)
 
 
 def retrieve(question: Question, chunks: list, bm: BM25, k: int) -> list:
-    """Top-k chunks by BM25, using the CONCISE question form.
+    """Top-k chunks by BM25, always including the document's opening.
 
-    Concise here and verbatim in the reader is deliberate, and measured: the
-    identical boilerplate prefix across all 41 categories dilutes an embedding
-    or a bag of words, while the reader was fine-tuned on the verbatim phrasing.
+    Concise question form here and verbatim in the reader is deliberate and
+    measured: the identical boilerplate prefix across all 41 categories dilutes a
+    bag of words, while the reader was fine-tuned on the verbatim phrasing.
+
+    WHY CHUNK 0 IS ALWAYS INCLUDED
+        BM25 systematically missed the front-loaded categories -- Document Name,
+        Agreement Date, Parties, Effective Date. A contract's title is
+        "SUPPLY CONTRACT"; the query "Document Name. The name of the contract"
+        shares no distinctive term with it, so lexical matching cannot find it.
+        But every contract opens with its own identity, which is a structural
+        fact rather than a statistical one.
+
+        Reserving one of the k slots for chunk 0, measured on the TRAIN split
+        (408 contracts available, 40 sampled, 1,055 answerable questions) so the
+        rule is not fitted to the test data it will be scored on:
+
+            k    BM25 alone   + chunk 0    change
+            1        0.2796      0.2711    -0.0085
+            3        0.4398      0.5981    +0.1583
+            5        0.5289      0.7005    +0.1716
+
+        Same reader cost, +17 points at k=5. It costs a little at k=1, where
+        spending the only slot on the opening loses when the answer is elsewhere.
     """
     scores = bm.scores(question_text(question, "concise"))
     order = sorted(range(len(chunks)), key=lambda i: -scores[i])
-    return [chunks[i] for i in order[:k]]
+    if k <= 1 or len(chunks) <= 1:
+        return [chunks[i] for i in order[:k]]
+    picked = [0, *[i for i in order if i != 0][: k - 1]]
+    return [chunks[i] for i in picked]
 
 
 def run(contracts: int, k: int, thresholds: tuple[float, ...]) -> dict:

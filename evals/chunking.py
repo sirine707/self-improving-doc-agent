@@ -98,6 +98,20 @@ def chunk_document(
     stride = window - overlap
     start = 0
     while start < len(text):
+        # Align the START to a word boundary too, not only the end.
+        #
+        # THE BUG THIS FIXES: only ends were aligned, so 8 of 12 chunks in a
+        # sample contract began mid-word -- "...rust SHENZHE|N YICHANGTAI..." --
+        # and an extractive reader's first token was garbage. It showed up in a
+        # real prediction as 'ENZHEN LEHEYUAN TRADING CO, LTD', a company name
+        # missing its first two letters.
+        if start > 0 and not text[start - 1].isspace():
+            nudged = text.find(" ", start)
+            # Only accept a nearby boundary: on text with no spaces for a long
+            # stretch, find() could skip most of a window and open a coverage gap.
+            if 0 <= nudged - start <= 40:
+                start = nudged + 1
+
         end = min(start + window, len(text))
         if end < len(text):
             # Nudge the boundary back to the last space within the final 10%.
@@ -107,7 +121,7 @@ def chunk_document(
         chunks.append(Chunk(index=len(chunks), start=start, end=end, text=text[start:end]))
         if end >= len(text):
             break
-        start += stride
+        start = chunks[-1].start + stride
     return chunks
 
 
