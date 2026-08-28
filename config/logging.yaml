@@ -12,17 +12,20 @@ formatters:
     format: "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s"
 
 handlers:
-  stdout:
+  stderr:
     class: logging.StreamHandler
     formatter: json
-    stream: ext://sys.stdout
+    # stderr, not stdout. A CLI that prints JSON results to stdout must keep logs
+    # off it -- one "reader retry" warning landed in the middle of an eval's JSON
+    # output and made it unparseable.
+    stream: ext://sys.stderr
 
 loggers:
   src:
     level: DEBUG
-    handlers: [stdout]
+    handlers: [stderr]
     propagate: false
 
 root:
   level: INFO
-  handlers: [stdout]
+  handlers: [stderr]
